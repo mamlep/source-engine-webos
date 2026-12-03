@@ -1882,7 +1882,7 @@ void CMaterialSystem::ReadConfigFromConVars( MaterialSystem_Config_t *pConfig )
 	pConfig->nShowMipLevels = mat_showmiplevels.GetInt();
 	pConfig->bReverseDepth = mat_reversedepth.GetInt() ? true : false;
 
-#ifdef DX_TO_GL_ABSTRACTION
+#if defined( DX_TO_GL_ABSTRACTION ) && !defined( PLATFORM_WEBOS ) // webOS: batching works on Mali and saves many draw calls
 	pConfig->bBufferPrimitives = false; // nillerusr: causes rendering bugs and sefaults with nvidia driver
 #else
 	pConfig->bBufferPrimitives = mat_bufferprimitives.GetInt() ? true : false;
@@ -3464,6 +3464,7 @@ void CMaterialSystem::ReleaseStandardTextures()
 //-----------------------------------------------------------------------------
 void CMaterialSystem::BeginFrame( float frameTime )
 {
+	WEBOS_PHASE( "mat BeginFrame" );
 	// Safety measure (calls should only come from the main thread, also check correct pairing)
 	if ( !ThreadInMainThread() || IsInFrame() )
 		return;
@@ -3522,8 +3523,52 @@ ConVar mat_queue_mode( "mat_queue_mode", "-1", FCVAR_ARCHIVE, "The queue/thread 
 
 ConVar mat_queue_report( "mat_queue_report", "0", FCVAR_ARCHIVE, "Report thread stalls.  Positive number will filter by stalls >= time in ms.  -1 reports all locks." );
 
+#ifdef PLATFORM_WEBOS
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#ifndef RUSAGE_THREAD
+#define RUSAGE_THREAD 1
+#endif
+// frame trace: one float for the calling thread since its previous call, preemptions (involuntary context switches)
+// + 0.01 * CPU milliseconds (capped at 99)
+static float WebOS_TraceThreadDelta()
+{
+	static __thread long s_nLastSw = -1;
+	static __thread double s_flLastCpu = 0;
+	struct rusage ru;
+	if ( getrusage( RUSAGE_THREAD, &ru ) != 0 )
+		return 0.0f;
+	struct timespec ts;
+	clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts );
+	const double flCpu = ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+	float fl = 0.0f;
+	if ( s_nLastSw >= 0 )
+	{
+		double flMs = flCpu - s_flLastCpu;
+		if ( flMs > 99.0 ) flMs = 99.0;
+		fl = (float)( ru.ru_nivcsw - s_nLastSw ) + 0.01f * (float)flMs;
+	}
+	s_nLastSw = ru.ru_nivcsw; s_flLastCpu = flCpu;
+	return fl;
+}
+#endif
 void CMaterialSystem::ThreadExecuteQueuedContext( CMatQueuedRenderContext *pContext )
 {
+	WEBOS_PHASE( "RT whole frame (render thread)" );
+#ifdef PLATFORM_WEBOS
+	static __thread int s_nTid = 0;
+	if ( !s_nTid )
+		s_nTid = (int)syscall( SYS_gettid );
+	g_WebOSTraceVals[6] = (double)s_nTid;	// the render thread's id, for the core placement in engine/host.cpp
+	// trace: when this render-thread frame ended, how long it took, and how much of that was waiting for the GL thread
+	struct RTTrace_t
+	{
+		double m_flStart;
+		RTTrace_t() : m_flStart( Plat_FloatTime() ) { g_WebOSTraceVals[1] = 0; }
+		~RTTrace_t() { const double t = Plat_FloatTime(); WebOS_TraceRecord( 1, t, (float)( ( t - m_flStart ) * 1000.0 ), (float)( g_WebOSTraceVals[1] * 1000.0 ), WebOS_TraceThreadDelta() ); }
+	} rtTrace;
+#endif
 #ifdef RAD_TELEMETRY_ENABLED
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s-%s", __FUNCTION__, GetMatString( m_ThreadMode ) );
 	CTelemetrySpikeDetector Spike( "ThreadExecuteQueuedContext", 1 );
@@ -3591,6 +3636,7 @@ class CThreadAcquire : public CJob
 
 void CMaterialSystem::EndFrame( void )
 {
+	WEBOS_PHASE( "mat EndFrame" );
 	// Safety measure (calls should only come from the main thread, also check correct pairing)
 	if ( !ThreadInMainThread() || !IsInFrame() )
 		return;
@@ -3698,7 +3744,14 @@ void CMaterialSystem::EndFrame( void )
 
 			if ( m_pActiveAsyncJob && !m_pActiveAsyncJob->IsFinished() )
 			{
+				WEBOS_PHASE( "mat EndFrame wait for render thread" );
+#ifdef PLATFORM_WEBOS
+				const double flWaitStart = Plat_FloatTime();
+#endif
 				m_pActiveAsyncJob->WaitForFinish(TT_INFINITE, pThreadPool);
+#ifdef PLATFORM_WEBOS
+				g_WebOSTraceVals[0] += Plat_FloatTime() - flWaitStart;	// main thread: waited for the render thread
+#endif
 
 				// Sync with GPU if we had a job for it, even if it finished early on CPU!
 				if ( !IsPC() && g_config.ForceHWSync() )

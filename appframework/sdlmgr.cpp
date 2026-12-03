@@ -21,6 +21,42 @@
 #include "tier1/convar.h"
 #ifdef TOGLES
 #include <EGL/egl.h>
+#ifdef PLATFORM_WEBOS
+#include "SDL_syswm.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <unistd.h>
+#include "webos_wlmali.inl"
+// wl_mali presentation (webos_wlmali.inl): WEBOS_WLMALI=1, set by the script that starts the game with libmali r46p0
+static bool WebOS_UseWLM()
+{
+	static int s_n = -1;
+	if ( s_n < 0 )
+		s_n = ( getenv( "WEBOS_WLMALI" ) && atoi( getenv( "WEBOS_WLMALI" ) ) > 0 ) ? 1 : 0;
+	return s_n != 0;
+}
+
+// wl_mali setup failed: restart this process (same pid, which rootrun.sh watches) as the plain launcher on the
+// system libmali. Returns only if that fails.
+static void WebOS_RestartWithSystemDriver()
+{
+	const char *pAppDir = getenv( "WEBOS_APPDIR" );
+	if ( !pAppDir || !pAppDir[0] )
+		return;
+	char szExe[MAX_PATH];
+	snprintf( szExe, sizeof( szExe ), "%s/hl2_launcher", pAppDir );
+	printf( "WEBOS wl_mali: falling back to the system libmali (%s)\n", szExe );
+	fflush( stdout );
+	unsetenv( "WEBOS_WLMALI" );
+	unsetenv( "WEBOS_NO_WINPASS" );
+	unsetenv( "LD_PRELOAD" );
+	unsetenv( "LD_LIBRARY_PATH" );
+	unsetenv( "NO_EXECVE_AGAIN" );
+	setenv( "WEBOS_LOG_APPEND", "1", 1 );
+	execl( szExe, szExe, (char *)NULL );
+	printf( "WEBOS wl_mali: exec %s failed: %s\n", szExe, strerror( errno ) );
+}
+#endif
 #endif
 
 // NOTE: This has to be the last file included! (turned off below, since this is included like a header)
@@ -525,7 +561,17 @@ InitReturnVal_t CSDLMgr::Init()
 		}
 
 #if defined( TOGLES )
-		if (SDL_GL_LoadLibrary("libGLESv3.so") == -1)
+#ifdef PLATFORM_WEBOS
+		if ( WebOS_UseWLM() )
+			;	// r46p0: no SDL GL (its EGL Wayland init fails there); webos_wlmali.inl makes the context
+		else
+#endif
+		if (SDL_GL_LoadLibrary("libGLESv3.so") == -1
+#ifdef PLATFORM_WEBOS
+			&& SDL_GL_LoadLibrary("libGLESv2.so.2") == -1 // webOS ships ES3 inside libGLESv2
+			&& SDL_GL_LoadLibrary("libGLESv2.so") == -1
+#endif
+			)
 #else
 		if (SDL_GL_LoadLibrary(NULL) == -1)
 #endif
@@ -604,6 +650,11 @@ InitReturnVal_t CSDLMgr::Init()
 #ifdef TOGLES
 	l_egl = dlopen("libEGL.so", RTLD_LAZY);
 	l_gles = dlopen("libGLESv3.so", RTLD_LAZY);
+#ifdef PLATFORM_WEBOS
+	if( !l_egl ) l_egl = dlopen("libEGL.so.1", RTLD_LAZY);
+	if( !l_gles ) l_gles = dlopen("libGLESv2.so.2", RTLD_LAZY);
+	if( !l_gles ) l_gles = dlopen("libGLESv2.so", RTLD_LAZY);
+#endif
 
 	if( l_egl )
 	{
@@ -618,7 +669,17 @@ InitReturnVal_t CSDLMgr::Init()
 	_eglGetDisplay = (t_eglGetDisplay)dlsym(l_egl, "eglGetDisplay");
 	_eglQueryString = (t_eglQueryString)dlsym(l_egl, "eglQueryString");
 
+#ifdef PLATFORM_WEBOS
+	// The render targets are sRGB textures and the final copy to the window decodes them, so the window surface must
+	// be sRGB or the picture comes out too dark. EGL_DEFAULT_DISPLAY must not be touched before SDL has set up its
+	// Wayland display, so the probe below is skipped and EGL_KHR_gl_colorspace is not checked: CreateHiddenGameWindow
+	// retries without sRGB if the surface cannot be made. WEBOS_SRGB_FB=0 asks for a plain surface.
+	if ( !getenv( "WEBOS_SRGB_FB" ) || atoi( getenv( "WEBOS_SRGB_FB" ) ) != 0 )
+		SET_GL_ATTR(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 1)
+	if( 0 )
+#else
 	if( _eglInitialize && _eglInitialize && _eglQueryString )
+#endif
 	{
 		EGLDisplay display = _eglGetDisplay(EGL_DEFAULT_DISPLAY);
 		if( _eglInitialize(display, NULL, NULL) != -1
@@ -656,10 +717,21 @@ InitReturnVal_t CSDLMgr::Init()
 	SET_GL_ATTR(SDL_GL_RED_SIZE, 8);
 	SET_GL_ATTR(SDL_GL_GREEN_SIZE, 8);
 	SET_GL_ATTR(SDL_GL_BLUE_SIZE, 8);
+#ifdef PLATFORM_WEBOS
+	// no alpha: the webOS compositor blends the surface by it, and the engine keeps depth there
+	// (WEBOS_GL_ALPHA / WEBOS_GL_DEPTH override the sizes for testing)
+	const int nWebOSAlpha = getenv( "WEBOS_GL_ALPHA" ) ? atoi( getenv( "WEBOS_GL_ALPHA" ) ) : 0;
+	const int nWebOSDepth = getenv( "WEBOS_GL_DEPTH" ) ? atoi( getenv( "WEBOS_GL_DEPTH" ) ) : 24;
+	SET_GL_ATTR(SDL_GL_ALPHA_SIZE, nWebOSAlpha);
+#else
 	SET_GL_ATTR(SDL_GL_ALPHA_SIZE, 8);
+#endif
 	SET_GL_ATTR(SDL_GL_DOUBLEBUFFER, 1);
 
-#ifdef OSX
+#if defined( PLATFORM_WEBOS )
+	SET_GL_ATTR(SDL_GL_DEPTH_SIZE, nWebOSDepth);
+	SET_GL_ATTR(SDL_GL_STENCIL_SIZE, nWebOSDepth ? 8 : 0);
+#elif defined( OSX )
 	SET_GL_ATTR(SDL_GL_DEPTH_SIZE, 0);
 #else
 	SET_GL_ATTR(SDL_GL_DEPTH_SIZE, 24);
@@ -818,9 +890,21 @@ bool CSDLMgr::CreateHiddenGameWindow( const char *pTitle, int width, int height 
 	int y = SDL_WINDOWPOS_CENTERED;
 	int flags = SDL_WINDOW_HIDDEN;
 #if defined( DX_TO_GL_ABSTRACTION )
+#ifdef PLATFORM_WEBOS
+	if ( !WebOS_UseWLM() )
+#endif
 	flags |= SDL_WINDOW_OPENGL;
 #endif
 	m_Window = SDL_CreateWindow( pTitle, x, y, width, height, flags );
+#ifdef PLATFORM_WEBOS
+	if ( m_Window == NULL && ( flags & SDL_WINDOW_OPENGL ) )
+	{
+		// e.g. a driver without EGL_KHR_gl_colorspace: SDL then refuses the sRGB surface
+		printf( "WEBOS window: %s; retrying without an sRGB surface (the picture will be too dark)\n", SDL_GetError() );
+		SDL_GL_SetAttribute( SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 0 );
+		m_Window = SDL_CreateWindow( pTitle, x, y, width, height, flags );
+	}
+#endif
 
 	if (m_Window == NULL)
 		Error( "Failed to create SDL window: %s", SDL_GetError() );
@@ -849,11 +933,102 @@ bool CSDLMgr::CreateHiddenGameWindow( const char *pTitle, int width, int height 
 #endif
 
 #if defined( DX_TO_GL_ABSTRACTION )
+#ifdef PLATFORM_WEBOS
+	if ( WebOS_UseWLM() )
+	{
+		if ( !WebOSWLM::Setup( m_Window, width, height, l_egl ) )
+		{
+			WebOS_RestartWithSystemDriver();
+			Error( "wl_mali presentation (libmali r46p0) could not be set up; see the log" );
+		}
+		m_GLContext = (SDL_GLContext)WebOSWLM::s_pCtx;
+		g_pfnWebOSCreateVideoWindow = WebOSWLM::CreateVideoWindow;
+		g_pfnWebOSDestroyVideoWindow = WebOSWLM::DestroyVideoWindow;
+	}
+	else
+#endif
+	{
 	m_GLContext = SDL_GL_CreateContext(m_Window);
 	if (m_GLContext == NULL)
 		Error( "Failed to create GL context: %s", SDL_GetError() );
 
 	SDL_GL_MakeCurrent(m_Window, m_GLContext);
+	}
+
+#ifdef PLATFORM_WEBOS
+	if ( !WebOS_UseWLM() )
+	// GPU job priority (EGL_IMG_context_priority, if the driver lists it). The LG compositor draws the screen on the
+	// same GPU right after every refresh tick; if its small job queues behind our frame's jobs it misses the refresh
+	// and a frame is lost although we were on time. A low priority context lets the driver run the compositor's job
+	// first. SDL cannot pass the attribute, so the context is recreated with plain EGL (on EGL platforms an
+	// SDL_GLContext is the EGLContext handle).
+	// WEBOS_GPU_PRIORITY=low|medium|high|auto (default auto: by kernel driver); medium keeps SDL's context.
+	{
+		const char *pPrio = getenv( "WEBOS_GPU_PRIORITY" );
+		EGLint nLevel = 0x3103;	// EGL_CONTEXT_PRIORITY_LOW_IMG
+		if ( !pPrio || !strcmp( pPrio, "auto" ) )
+		{
+			// LG's stock r9p0 kernel driver: low (slightly fewer lost frames). Any other: medium. r56p0 soft-stops a
+			// low priority context's jobs for the compositor about once a frame, which loses more frames than it saves.
+			char szVer[64] = "";
+			FILE *fVer = fopen( "/sys/module/mali_kbase/version", "r" );
+			if ( fVer )
+			{
+				if ( !fgets( szVer, sizeof( szVer ), fVer ) ) szVer[0] = 0;
+				fclose( fVer );
+			}
+			pPrio = ( szVer[0] && !strstr( szVer, "r9p0" ) ) ? "medium" : "low";
+			printf( "WEBOS GPU priority: kernel driver '%.30s' -> %s\n", szVer[0] ? szVer : "?", pPrio );
+		}
+		if ( pPrio && !strcmp( pPrio, "medium" ) ) nLevel = 0;
+		if ( pPrio && !strcmp( pPrio, "high" ) ) nLevel = 0x3101;	// EGL_CONTEXT_PRIORITY_HIGH_IMG
+		typedef EGLDisplay (*t_GetCurDpy)( void );
+		typedef EGLContext (*t_GetCurCtx)( void );
+		typedef EGLBoolean (*t_QueryCtx)( EGLDisplay, EGLContext, EGLint, EGLint * );
+		typedef EGLBoolean (*t_ChooseCfg)( EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint * );
+		typedef EGLContext (*t_CreateCtx)( EGLDisplay, EGLConfig, EGLContext, const EGLint * );
+		typedef EGLBoolean (*t_DestroyCtx)( EGLDisplay, EGLContext );
+		t_GetCurDpy pGetDpy = l_egl ? (t_GetCurDpy)dlsym( l_egl, "eglGetCurrentDisplay" ) : NULL;
+		t_GetCurCtx pGetCtx = l_egl ? (t_GetCurCtx)dlsym( l_egl, "eglGetCurrentContext" ) : NULL;
+		t_QueryCtx pQuery = l_egl ? (t_QueryCtx)dlsym( l_egl, "eglQueryContext" ) : NULL;
+		t_ChooseCfg pChoose = l_egl ? (t_ChooseCfg)dlsym( l_egl, "eglChooseConfig" ) : NULL;
+		t_CreateCtx pCreate = l_egl ? (t_CreateCtx)dlsym( l_egl, "eglCreateContext" ) : NULL;
+		t_DestroyCtx pDestroy = l_egl ? (t_DestroyCtx)dlsym( l_egl, "eglDestroyContext" ) : NULL;
+		if ( nLevel && pGetDpy && pGetCtx && pQuery && pChoose && pCreate && pDestroy )
+		{
+			EGLDisplay dpy = pGetDpy();
+			EGLContext old = pGetCtx();
+			EGLint nCfgId = 0, nVer = 0, nCfgs = 0, nGot = 0;
+			EGLConfig cfg = 0;
+			const char *pExt = _eglQueryString ? _eglQueryString( dpy, EGL_EXTENSIONS ) : NULL;
+			if ( pExt && strstr( pExt, "EGL_IMG_context_priority" ) && old != EGL_NO_CONTEXT
+				&& pQuery( dpy, old, EGL_CONFIG_ID, &nCfgId ) && pQuery( dpy, old, EGL_CONTEXT_CLIENT_VERSION, &nVer ) )
+			{
+				const EGLint cfgAttr[] = { EGL_CONFIG_ID, nCfgId, EGL_NONE };
+				if ( pChoose( dpy, cfgAttr, &cfg, 1, &nCfgs ) && nCfgs == 1 )
+				{
+					const EGLint ctxAttr[] = { EGL_CONTEXT_CLIENT_VERSION, nVer, 0x3100, nLevel, EGL_NONE };	// EGL_CONTEXT_PRIORITY_LEVEL_IMG
+					EGLContext ctx = pCreate( dpy, cfg, EGL_NO_CONTEXT, ctxAttr );
+					if ( ctx != EGL_NO_CONTEXT )
+					{
+						if ( SDL_GL_MakeCurrent( m_Window, (SDL_GLContext)ctx ) == 0 )
+						{
+							SDL_GL_DeleteContext( m_GLContext );
+							m_GLContext = (SDL_GLContext)ctx;
+							pQuery( dpy, ctx, 0x3100, &nGot );
+						}
+						else
+						{
+							SDL_GL_MakeCurrent( m_Window, m_GLContext );
+							pDestroy( dpy, ctx );
+						}
+					}
+				}
+			}
+			printf( "WEBOS GPU priority: asked 0x%x, context has 0x%x (0x3101 high, 0x3102 medium, 0x3103 low; 0 = not applied), config %d, GLES %d\n", nLevel, nGot, nCfgId, nVer );
+		}
+	}
+#endif
 
 #if defined ANDROID && !defined TOGLES
 	if( l_gl4es )
@@ -918,6 +1093,10 @@ bool CSDLMgr::CreateHiddenGameWindow( const char *pTitle, int width, int height 
 
 	// Blank out the initial window, so we're not looking at uninitialized
 	//  video RAM trash until we start proper drawing.
+#ifdef PLATFORM_WEBOS
+	if ( !WebOS_UseWLM() )	// wl_mali: the compositor buffers were cleared at setup
+#endif
+	{
 	gGL->glClearColor(0,0,0,0);
 	gGL->glClear(GL_COLOR_BUFFER_BIT);
 	SDL_GL_SwapWindow(m_Window);
@@ -925,6 +1104,7 @@ bool CSDLMgr::CreateHiddenGameWindow( const char *pTitle, int width, int height 
 	SDL_GL_SwapWindow(m_Window);
 	gGL->glClear(GL_COLOR_BUFFER_BIT);
 	SDL_GL_SwapWindow(m_Window);
+	}
 #endif // DX_TO_GL_ABSTRACTION
 
 	m_WindowWidth = width;
@@ -979,6 +1159,10 @@ bool CSDLMgr::MakeContextCurrent( PseudoGLContextPtr hContext )
 	SDLAPP_FUNC;
 
 	// We only ever have one GL context on Linux at the moment, so don't spam these calls.
+#ifdef PLATFORM_WEBOS
+	if ( WebOS_UseWLM() )
+		return WebOSWLM::MakeCurrent( hContext );
+#endif
 	return SDL_GL_MakeCurrent(m_Window, (SDL_GLContext)hContext ) == 0;
 }
 
@@ -1143,7 +1327,14 @@ void CSDLMgr::OnFrameRendered()
 	{
 
 
+#ifdef PLATFORM_WEBOS
+		// runs every frame: look the cvar up by name only until it exists (the client registers it)
+		static ConVarRef rawinput( "m_rawinput", true );
+		if ( !rawinput.IsValid() )
+			rawinput.Init( "m_rawinput", true );
+#else
 		ConVarRef rawinput( "m_rawinput" );
+#endif
 
 #if defined( OSX ) || defined( ANDROID )
 		// We default raw input to on on Mac/Android and set it one time for all users since
@@ -1167,10 +1358,19 @@ void CSDLMgr::OnFrameRendered()
 			bRelativeMouseMode = SDL_FALSE;
 		}
 
+#ifdef PLATFORM_WEBOS
+		// The engine asks for the same state every frame; SDL is only told when its own state differs
+		// (SDL_ShowCursor redraws the cursor even when nothing changes).
+		const bool bSame = ( !!SDL_GetWindowGrab( m_Window ) == !!bWindowGrab && !!SDL_GetRelativeMouseMode() == !!bRelativeMouseMode
+			&& SDL_ShowCursor( SDL_QUERY ) == ( m_bCursorVisible ? 1 : 0 ) );
+		if ( !bSame )
+#endif
+		{
 		SDL_SetWindowGrab( m_Window, bWindowGrab );
 		SDL_SetRelativeMouseMode( bRelativeMouseMode );
 
 		SDL_ShowCursor( m_bCursorVisible ? 1 : 0 );
+		}
 
 		// force non-fullscreen windows to the foreground if grabbed, so you can't get your mouse locked to something in the background.
 		if ( bWindowGrab && !m_bFullScreen )
@@ -1433,6 +1633,11 @@ void CSDLMgr::ShowPixels( CShowPixelsParams *params )
 	CFastTimer tm;
 	tm.Start();
 
+#ifdef PLATFORM_WEBOS
+	if ( WebOS_UseWLM() )
+		WebOSWLM::Present();
+	else
+#endif
 	SDL_GL_SwapWindow( m_Window );
 
 	m_flPrevGLSwapWindowTime = tm.GetDurationInProgress().GetMillisecondsF();
@@ -1750,6 +1955,25 @@ void CSDLMgr::PumpWindowsMessageLoop()
 	{
 		nEventsProcessed++;
 
+#ifdef PLATFORM_WEBOS
+		// SDL_EVLOG=1: log every SDL event
+		static int s_bEvLog = -1;
+		if ( s_bEvLog < 0 )
+			s_bEvLog = getenv( "SDL_EVLOG" ) ? 1 : 0;
+		if ( s_bEvLog )
+		{
+			switch ( event.type )
+			{
+			case SDL_MOUSEMOTION: printf( "EVLOG motion x=%d y=%d rel=%d,%d focus=%d\n", event.motion.x, event.motion.y, event.motion.xrel, event.motion.yrel, (int)m_bHasFocus ); break;
+			case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: printf( "EVLOG button %s btn=%d x=%d y=%d which=%u\n", event.type == SDL_MOUSEBUTTONDOWN ? "down" : "up", event.button.button, event.button.x, event.button.y, event.button.which ); break;
+			case SDL_KEYDOWN: case SDL_KEYUP: printf( "EVLOG key %s scancode=%d sym=%d repeat=%d\n", event.type == SDL_KEYDOWN ? "down" : "up", event.key.keysym.scancode, event.key.keysym.sym, event.key.repeat ); break;
+			case SDL_WINDOWEVENT: printf( "EVLOG window event=%d\n", event.window.event ); break;
+			case SDL_FINGERDOWN: case SDL_FINGERUP: case SDL_FINGERMOTION: printf( "EVLOG finger type=%x x=%f y=%f\n", event.type, event.tfinger.x, event.tfinger.y ); break;
+			default: printf( "EVLOG type=%x\n", event.type ); break;
+			}
+		}
+#endif
+
 		switch ( event.type )
 		{
 			case SDL_MOUSEMOTION:
@@ -1942,6 +2166,14 @@ void CSDLMgr::PumpWindowsMessageLoop()
 
 			case SDL_KEYUP:
 			case SDL_KEYDOWN:
+#ifdef PLATFORM_WEBOS
+				// LG remote Back button (SDL_SCANCODE_WEBOS_BACK in the webOS SDL fork) acts as Escape
+				if ( event.key.keysym.scancode == (SDL_Scancode)482 )
+				{
+					event.key.keysym.scancode = SDL_SCANCODE_ESCAPE;
+					event.key.keysym.sym = SDLK_ESCAPE;
+				}
+#endif
 				handleKeyInput(event);
 				break;
 
@@ -2016,6 +2248,11 @@ void CSDLMgr::DecWindowRefCount()
 #if defined( DX_TO_GL_ABSTRACTION )
 		if ( m_Window )
 		{
+#ifdef PLATFORM_WEBOS
+			if ( WebOS_UseWLM() )
+				WebOSWLM::MakeCurrent( m_GLContext );
+			else
+#endif
 			SDL_GL_MakeCurrent( m_Window, m_GLContext );
 		}
 
@@ -2135,6 +2372,24 @@ void CSDLMgr::DisplayedSize( uint &width, uint &height )
 
 	int w, h;
 	SDL_GetWindowSize(m_Window, &w, &h);
+#ifdef PLATFORM_WEBOS
+	// the present blit targets the GL surface, whose size can differ from the window's on webOS
+	int dw = 0, dh = 0;
+	SDL_GL_GetDrawableSize( m_Window, &dw, &dh );
+	static int s_nLogged = 0;
+	if ( s_nLogged < 3 )
+	{
+		s_nLogged++;
+		SDL_DisplayMode dm = {};
+		SDL_GetDesktopDisplayMode( 0, &dm );
+		printf( "WEBOS DisplayedSize: window %dx%d drawable %dx%d desktop %dx%d\n", w, h, dw, dh, dm.w, dm.h );
+	}
+	if ( dw > 0 && dh > 0 )
+	{
+		w = dw;
+		h = dh;
+	}
+#endif
 	width = (uint) w;
 	height = (uint) h;
 }

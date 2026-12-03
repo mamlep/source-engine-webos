@@ -1852,6 +1852,7 @@ static void SV_ParallelSendSnapshot( CGameClient *& pClient )
 
 void CGameServer::SendClientMessages ( bool bSendSnapshots )
 {
+	WEBOS_PHASE( "sv SendClientMessages" );
 	VPROF_BUDGET( "SendClientMessages", VPROF_BUDGETGROUP_OTHER_NETWORKING );
 	
 	// build individual updates
@@ -2810,6 +2811,7 @@ bool SV_HasPlayers()
 //-----------------------------------------------------------------------------
 void SV_Think( bool bIsSimulating )
 {
+	WEBOS_PHASE( "sv SV_Think" );
 	VPROF( "SV_Physics" );
 	tmZone( TELEMETRY_LEVEL1, TMZF_NONE, "SV_Think(%s)", bIsSimulating ? "simulating" : "not simulating" );
 	

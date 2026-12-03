@@ -662,6 +662,10 @@ bool CVideoMode_Common::CreateGameWindow( int nWidth, int nHeight, bool bWindowe
         DrawStartupGraphic();
 
 		COM_TimestampedLog( "DrawStartupGraphic - Finish" );
+#ifdef PLATFORM_WEBOS
+		extern void WebOS_PanelHzStart();
+		WebOS_PanelHzStart();	// webos_panelrate.cpp: the panel timing, under the start-up picture
+#endif
     }
 
     return true;

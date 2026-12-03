@@ -2241,6 +2241,66 @@ void CModelRender::DrawModelExecute( const DrawModelState_t &state, const ModelR
 		drawFlags |= STUDIORENDER_GENERATE_STATS;
 	}
 
+#ifdef PLATFORM_WEBOS
+	// diagnostics: touch /tmp/modelstats -> per-model draw and triangle counts over the next 120 frames go to the log
+	{
+		extern int host_framecount;
+		static struct { const studiohdr_t *pHdr; int nDraws, nTris, nLodSum, nNumLods; } s_Stat[96];
+		static int s_nStat = 0, s_nStartFrame = -1, s_nCheckFrame = 0;
+		if ( s_nStartFrame < 0 && host_framecount != s_nCheckFrame && ( host_framecount & 63 ) == 0 )
+		{
+			s_nCheckFrame = host_framecount;
+			if ( access( "/tmp/modelstats", F_OK ) == 0 )
+			{
+				unlink( "/tmp/modelstats" );
+				s_nStartFrame = host_framecount;
+				s_nStat = 0;
+			}
+		}
+		if ( s_nStartFrame >= 0 && !bShadowDepth && !bSSAODepth )
+		{
+			if ( host_framecount - s_nStartFrame >= 120 )
+			{
+				for ( int i = 0; i < s_nStat; i++ )
+					printf( "MODELSTAT %6.1f k tris/frame  %5.2f draws/frame  avg lod %.2f of %d  %s\n", s_Stat[i].nTris / 120000.0f, s_Stat[i].nDraws / 120.0f,
+						s_Stat[i].nDraws ? s_Stat[i].nLodSum / (float)s_Stat[i].nDraws : 0.0f, s_Stat[i].nNumLods, s_Stat[i].pHdr->pszName() );
+				printf( "MODELSTAT end\n" );
+				s_nStartFrame = -1;
+			}
+			else if ( info.m_pHardwareData && info.m_pStudioHdr )
+			{
+				int i;
+				for ( i = 0; i < s_nStat; i++ )
+					if ( s_Stat[i].pHdr == info.m_pStudioHdr )
+						break;
+				if ( i == s_nStat && s_nStat < 96 )
+				{
+					s_Stat[i].pHdr = info.m_pStudioHdr; s_Stat[i].nDraws = s_Stat[i].nTris = s_Stat[i].nLodSum = 0; s_Stat[i].nNumLods = info.m_pHardwareData->m_NumLODs;
+					s_nStat++;
+				}
+				if ( i < s_nStat )
+				{
+					int nLod = info.m_Lod;
+					if ( nLod < 0 ) nLod = 0;
+					if ( nLod >= info.m_pHardwareData->m_NumLODs ) nLod = info.m_pHardwareData->m_NumLODs - 1;
+					int nTris = 0;
+					if ( nLod >= 0 && info.m_pHardwareData->m_pLODs )
+					{
+						studioloddata_t &lod = info.m_pHardwareData->m_pLODs[nLod];
+						for ( int m = 0; m < info.m_pHardwareData->m_NumStudioMeshes; m++ )
+						{
+							studiomeshdata_t &mesh = lod.m_pMeshData[m];
+							for ( int g = 0; g < mesh.m_NumGroup; g++ )
+								for ( int k = 0; k < mesh.m_pMeshGroup[g].m_NumStrips; k++ )
+									nTris += mesh.m_pMeshGroup[g].m_pStripData[k].numIndices / 3;
+						}
+					}
+					s_Stat[i].nDraws++; s_Stat[i].nTris += nTris; s_Stat[i].nLodSum += nLod;
+				}
+			}
+		}
+	}
+#endif
 	DrawModelResults_t results;
 	g_pStudioRender->DrawModel( &results, info, pBoneToWorld, pFlexWeights, 
 		pFlexDelayedWeights, pInfo.origin, drawFlags );
@@ -2283,6 +2343,7 @@ int CModelRender::DrawModel(
 	const matrix3x4_t* pModelToWorld,
 	const matrix3x4_t *pLightingOffset )
 {
+	WEBOS_PHASE( "eng DrawModel" );
 	ModelRenderInfo_t sInfo;
 	sInfo.flags = flags;
 	sInfo.pRenderable = pRenderable;

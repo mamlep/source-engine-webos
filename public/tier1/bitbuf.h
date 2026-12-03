@@ -255,7 +255,9 @@ public:
 
 public:
 	// The current buffer.
-	uint32* RESTRICT m_pData;
+	// not RESTRICT: the same memory is also accessed through GetData() / GetBasePointer() (e.g. sent as a packet).
+	// With link-time optimisation the false no-alias promise dropped stores (connection challenge).
+	uint32* m_pData;
 	int				m_nDataBytes;
 	int				m_nDataBits;
 	
@@ -334,19 +336,30 @@ BITBUF_INLINE void bf_write::SetOverflowFlag() RESTRICT
 	m_bOverflow = true;
 }
 
+// The writers merge new bits into words that may not have been written yet (the buffers are not cleared). Reading
+// those is undefined, and with link-time optimisation the compiler can fold the merge into garbage (seen: a
+// corrupted connection challenge). The empty asm makes the loaded word an ordinary value; it compiles to nothing.
+FORCEINLINE uint32 BitBuf_Defined( uint32 v )
+{
+#if defined( __GNUC__ )
+	__asm__( "" : "+r"( v ) );
+#endif
+	return v;
+}
+
 BITBUF_INLINE void bf_write::WriteOneBitNoCheck(int nValue)
 {
 #if __i386__
 	if(nValue)
-		m_pData[m_iCurBit >> 5] |= 1u << (m_iCurBit & 31);
+		m_pData[m_iCurBit >> 5] = BitBuf_Defined( m_pData[m_iCurBit >> 5] ) | ( 1u << (m_iCurBit & 31) );
 	else
-		m_pData[m_iCurBit >> 5] &= ~(1u << (m_iCurBit & 31));
+		m_pData[m_iCurBit >> 5] = BitBuf_Defined( m_pData[m_iCurBit >> 5] ) & ~( 1u << (m_iCurBit & 31) );
 #else
 	extern uint32 g_LittleBits[32];
 	if(nValue)
-		m_pData[m_iCurBit >> 5] |= g_LittleBits[m_iCurBit & 31];
+		m_pData[m_iCurBit >> 5] = BitBuf_Defined( m_pData[m_iCurBit >> 5] ) | g_LittleBits[m_iCurBit & 31];
 	else
-		m_pData[m_iCurBit >> 5] &= ~g_LittleBits[m_iCurBit & 31];
+		m_pData[m_iCurBit >> 5] = BitBuf_Defined( m_pData[m_iCurBit >> 5] ) & ~g_LittleBits[m_iCurBit & 31];
 #endif
 
 	++m_iCurBit;
@@ -375,15 +388,15 @@ inline void	bf_write::WriteOneBitAt( int iBit, int nValue )
 
 #if __i386__
 	if(nValue)
-		m_pData[iBit >> 5] |= 1u << (iBit & 31);
+		m_pData[iBit >> 5] = BitBuf_Defined( m_pData[iBit >> 5] ) | ( 1u << (iBit & 31) );
 	else
-		m_pData[iBit >> 5] &= ~(1u << (iBit & 31));
+		m_pData[iBit >> 5] = BitBuf_Defined( m_pData[iBit >> 5] ) & ~( 1u << (iBit & 31) );
 #else
 	extern uint32 g_LittleBits[32];
 	if(nValue)
-		m_pData[iBit >> 5] |= g_LittleBits[iBit & 31];
+		m_pData[iBit >> 5] = BitBuf_Defined( m_pData[iBit >> 5] ) | g_LittleBits[iBit & 31];
 	else
-		m_pData[iBit >> 5] &= ~g_LittleBits[iBit & 31];
+		m_pData[iBit >> 5] = BitBuf_Defined( m_pData[iBit >> 5] ) & ~g_LittleBits[iBit & 31];
 #endif
 }
 
@@ -415,7 +428,7 @@ BITBUF_INLINE void bf_write::WriteUBitLong( unsigned int curData, int numbits, b
 
 	// Mask in a dword.
 	Assert( (iDWord*4 + sizeof(int32)) <= (unsigned int)m_nDataBytes );
-    uint32 * RESTRICT pOut = &m_pData[iDWord];
+    uint32 * pOut = &m_pData[iDWord];
 
 	// Rotate data into dword alignment
 	curData = (curData << iCurBitMasked) | (curData >> (32 - iCurBitMasked));
@@ -427,8 +440,8 @@ BITBUF_INLINE void bf_write::WriteUBitLong( unsigned int curData, int numbits, b
 	
 	// Only look beyond current word if necessary (avoid access violation)
 	int i = mask2 & 1;
-    uint32 dword1 = LoadLittleDWord( pOut, 0 );
-    uint32 dword2 = LoadLittleDWord( pOut, i );
+    uint32 dword1 = BitBuf_Defined( LoadLittleDWord( pOut, 0 ) );
+    uint32 dword2 = BitBuf_Defined( LoadLittleDWord( pOut, i ) );
 	
 	// Drop bits into place
 	dword1 ^= ( mask1 & ( curData ^ dword1 ) );
@@ -651,7 +664,7 @@ public:
 public:
 
 	// The current buffer.
-	const unsigned char* RESTRICT m_pData;
+	const unsigned char* m_pData;	// not RESTRICT: see bf_write::m_pData
 	int						m_nDataBytes;
 	int						m_nDataBits;
 	
@@ -728,7 +741,7 @@ inline bool bf_read::CheckForOverflow(int nBits)
 inline int bf_read::ReadOneBitNoCheck()
 {
 #if VALVE_LITTLE_ENDIAN
-	unsigned int value = ((uint32 * RESTRICT)m_pData)[m_iCurBit >> 5] >> (m_iCurBit & 31);
+	unsigned int value = ((uint32 *)m_pData)[m_iCurBit >> 5] >> (m_iCurBit & 31);
 #else
 	unsigned char value = m_pData[m_iCurBit >> 3] >> (m_iCurBit & 7);
 #endif
@@ -791,8 +804,8 @@ BITBUF_INLINE unsigned int bf_read::ReadUBitLong( int numbits ) RESTRICT
 	unsigned int bitmask = g_ExtraMasks[numbits];
 #endif
 
-	unsigned int dw1 = LoadLittleDWord( (uint32* RESTRICT)m_pData, iWordOffset1 ) >> iStartBit;
-	unsigned int dw2 = LoadLittleDWord( (uint32* RESTRICT)m_pData, iWordOffset2 ) << (32 - iStartBit);
+	unsigned int dw1 = LoadLittleDWord( (uint32*)m_pData, iWordOffset1 ) >> iStartBit;
+	unsigned int dw2 = LoadLittleDWord( (uint32*)m_pData, iWordOffset2 ) << (32 - iStartBit);
 
 	return (dw1 | dw2) & bitmask;
 }

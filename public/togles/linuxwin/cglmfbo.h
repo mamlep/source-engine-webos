@@ -73,6 +73,9 @@ struct GLMFBOTexAttachParams
 class CGLMFBO
 {
 	friend class GLMContext;
+#ifdef PLATFORM_WEBOS
+	friend const char *WebOS_FBOLabel( class CGLMFBO *fbo );
+#endif
 	friend class GLMTester;
 	friend class CGLMTex;
 

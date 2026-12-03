@@ -3178,6 +3178,7 @@ static ConVar cl_interpolate( "cl_interpolate", "1.0f", FCVAR_USERINFO | FCVAR_D
 // (static function)
 void C_BaseEntity::InterpolateServerEntities()
 {
+	WEBOS_PHASE( "cl InterpolateServerEntities" );
 	VPROF_BUDGET( "C_BaseEntity::InterpolateServerEntities", VPROF_BUDGETGROUP_INTERPOLATION );
 
 	s_bInterpolate = cl_interpolate.GetBool();

@@ -1610,6 +1610,7 @@ bool CPrediction::PerformPrediction( bool received_new_world_update, C_BasePlaye
 void CPrediction::Update( int startframe, bool validframe, 
 						 int incoming_acknowledged, int outgoing_command )
 {
+	WEBOS_PHASE( "cl Prediction" );
 #if !defined( NO_ENTITY_PREDICTION )
 	VPROF_BUDGET( "CPrediction::Update", VPROF_BUDGETGROUP_PREDICTION );
 

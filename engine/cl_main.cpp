@@ -75,6 +75,12 @@
 #include "language.h"
 #include "igame.h"
 
+#ifdef PLATFORM_WEBOS
+#include <unistd.h>
+#include <pthread.h>
+#include "webos_splashgen.h"
+#endif
+
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
@@ -97,7 +103,12 @@ extern ConVar rcon_password;
 extern ConVar host_framerate;
 extern ConVar cl_clanid;
 
+#ifdef PLATFORM_WEBOS
+static void WebOS_UnlockedChaptersChanged( IConVar *, const char *, float );
+ConVar sv_unlockedchapters( "sv_unlockedchapters", "1", FCVAR_ARCHIVE | FCVAR_ARCHIVE_XBOX, "Highest unlocked game chapter.", WebOS_UnlockedChaptersChanged );
+#else
 ConVar sv_unlockedchapters( "sv_unlockedchapters", "1", FCVAR_ARCHIVE | FCVAR_ARCHIVE_XBOX, "Highest unlocked game chapter." );
+#endif
 
 static ConVar tv_nochat	( "tv_nochat", "0", FCVAR_ARCHIVE | FCVAR_USERINFO, "Don't receive chat messages from other SourceTV spectators" );
 static ConVar cl_LocalNetworkBackdoor( "cl_localnetworkbackdoor", "1", 0, "Enable network optimizations for single player games." );
@@ -2119,6 +2130,7 @@ void CL_SendMove( void )
 
 void CL_Move(float accumulated_extra_samples, bool bFinalTick )
 {
+	WEBOS_PHASE( "CL_Move" );
 	if ( !cl.IsConnected() )
 		return;
 
@@ -2395,6 +2407,10 @@ bool CL_ShouldLoadBackgroundLevel( const CCommand &args )
 #define DEFAULT_BACKGROUND_NAME	"background01"
 
 int g_iRandomChapterIndex = -1;
+#ifdef PLATFORM_WEBOS
+static int WebOS_ReadRolledChapter();
+static int s_nWebOSNumChapters = 0;	// chapters in ChapterBackgrounds.txt, from CL_GetBackgroundLevelName
+#endif
 
 int CL_GetBackgroundLevelIndex( int nNumChapters )
 {
@@ -2410,6 +2426,12 @@ int CL_GetBackgroundLevelIndex( int nNumChapters )
 
 	if ( sv_unlockedchapters.GetInt() >= ( nNumChapters-1 ) )
 	{
+#ifdef PLATFORM_WEBOS
+		// rolled by the previous launch, which put this background in the launcher's splash (WebOS_UpdateSplash)
+		const int nRolled = WebOS_ReadRolledChapter();
+		if ( nRolled >= 1 && nRolled <= nNumChapters )
+			return g_iRandomChapterIndex = nRolled;
+#endif
 		RandomSeed( Plat_MSTime() );
 		g_iRandomChapterIndex = iChapterIndex = RandomInt( 1, nNumChapters );
 	}
@@ -2472,6 +2494,9 @@ void CL_GetBackgroundLevelName( char *pszBackgroundName, int bufSize, bool bMapN
 			pChapters = pChapters->GetNextKey();
 		}	
 
+#ifdef PLATFORM_WEBOS
+		s_nWebOSNumChapters = nNumChapters;
+#endif
 		int nChapterToLoad = CL_GetBackgroundLevelIndex( nNumChapters );
 
 		// Find the chapter background with this index
@@ -2492,6 +2517,233 @@ void CL_GetBackgroundLevelName( char *pszBackgroundName, int bufSize, bool bMapN
 //-----------------------------------------------------------------------------
 // Purpose: Callback to open the game menus
 //-----------------------------------------------------------------------------
+#ifdef PLATFORM_WEBOS
+// Launcher splash: webOS shows <app dir>/splash.png (appinfo.json splashBackground) before the game runs, so the game
+// copies the next launch's menu background picture (splash_<background>.png) over it. Once the random background roll
+// applies (chapter N-1 unlocked), the next launch's roll is made here and kept in splash_chapter.txt for
+// CL_GetBackgroundLevelIndex. A read-only app directory (installed app, no root) leaves all of this off.
+// The package ships a black splash.png; the splash_<background>.png pictures are made here from the game's textures
+// (webos_splashgen.h), so the first launch shows black and later ones the game's startup graphic.
+
+// pOut = <app dir>/pName; the app dir is the executable's folder or its parent (r46/), whichever holds appinfo.json
+static bool WebOS_AppFile( char *pOut, int nOut, const char *pName )
+{
+	char szDir[MAX_PATH];
+	ssize_t n = readlink( "/proc/self/exe", szDir, sizeof( szDir ) - 1 );
+	if ( n <= 0 )
+		return false;
+	szDir[n] = 0;
+	for ( int nUp = 0; nUp < 2; nUp++ )	// the app folder, or the r46/ folder inside it
+	{
+		char *pSlash = strrchr( szDir, '/' );
+		if ( !pSlash )
+			return false;
+		*pSlash = 0;
+		V_snprintf( pOut, nOut, "%s/appinfo.json", szDir );
+		if ( access( pOut, F_OK ) == 0 )
+		{
+			V_snprintf( pOut, nOut, "%s/%s", szDir, pName );
+			return true;
+		}
+	}
+	return false;
+}
+
+static int WebOS_ReadRolledChapter()
+{
+	char szPath[MAX_PATH];
+	int nChapter = 0;
+	FILE *f = WebOS_AppFile( szPath, sizeof( szPath ), "splash_chapter.txt" ) ? fopen( szPath, "r" ) : NULL;
+	if ( f )
+	{
+		if ( fscanf( f, "%d", &nChapter ) != 1 )
+			nChapter = 0;
+		fclose( f );
+	}
+	return nChapter;
+}
+
+static bool s_bWebOSSplashReady = false;	// set once the menu is up: the config loaded at start-up changes nothing
+
+// Work for the splash thread: the two VTF files are read on the main thread, so the thread never touches the engine
+// filesystem (it may still run while the engine shuts down) and uses only stdio.
+struct WebOSSplashJob_t
+{
+	char szFrom[MAX_PATH];	// <app dir>/splash_<background>.png
+	char szTo[MAX_PATH];	// <app dir>/splash.png, or empty: only make szFrom
+	CUtlBuffer bg, loading;	// VTF files when szFrom is to be made, else empty
+};
+
+static bool WebOS_ReadWholeFile( const char *pPath, CUtlBuffer &buf )
+{
+	FILE *f = fopen( pPath, "rb" );
+	if ( !f )
+		return false;
+	char chunk[16384];
+	size_t n;
+	while ( ( n = fread( chunk, 1, sizeof( chunk ), f ) ) > 0 )
+		buf.Put( chunk, (int)n );
+	const bool bOk = !ferror( f ) && buf.IsValid();
+	fclose( f );
+	return bOk;
+}
+
+// writes pPath.tmp, then renames it over pPath
+static bool WebOS_WriteFileAtomic( const char *pPath, const void *pData, size_t nSize )
+{
+	char szTmp[MAX_PATH];
+	V_snprintf( szTmp, sizeof( szTmp ), "%s.tmp", pPath );
+	FILE *f = fopen( szTmp, "wb" );
+	bool bOk = f && fwrite( pData, 1, nSize, f ) == nSize;
+	if ( f && fclose( f ) != 0 )
+		bOk = false;
+	if ( bOk && rename( szTmp, pPath ) == 0 )
+		return true;
+	unlink( szTmp );
+	return false;
+}
+
+// On a detached thread during the menu's fade-in: makes the picture if it is missing (~30 MB peak memory), then
+// copies it (about 0.7 MB) over splash.png. Jobs are serialised: they share the .tmp files.
+static void *WebOS_CopySplash( void *p )
+{
+	static pthread_mutex_t s_Mutex = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock( &s_Mutex );
+	WebOSSplashJob_t *pJob = (WebOSSplashJob_t *)p;
+	const char *pFrom = pJob->szFrom, *pTo = pJob->szTo;
+	const char *pName = strrchr( pFrom, '/' ) ? strrchr( pFrom, '/' ) + 1 : pFrom;
+	bool bOk = true;
+	if ( pJob->bg.TellPut() && access( pFrom, F_OK ) != 0 )	// an earlier job may have made it meanwhile
+	{
+		const double flStart = Plat_FloatTime();
+		uint8_t *pPng = NULL;
+		size_t nPng = 0;
+		const char *pErr = WebOSSplash::Generate( (const uint8_t *)pJob->bg.Base(), pJob->bg.TellPut(),
+			(const uint8_t *)pJob->loading.Base(), pJob->loading.TellPut(), &pPng, &nPng );
+		if ( !pErr && !WebOS_WriteFileAtomic( pFrom, pPng, nPng ) )
+			pErr = "write failed";
+		if ( pErr )
+			printf( "WEBOS splash: can't make %s: %s\n", pName, pErr );
+		else
+			printf( "WEBOS splash: made %s (%u KB, %.1f s)\n", pName, (unsigned)( nPng >> 10 ), Plat_FloatTime() - flStart );
+		free( pPng );
+		bOk = !pErr;
+	}
+	CUtlBuffer from, to;
+	if ( !pTo[0] )
+		;	// make-only job
+	else if ( bOk && !WebOS_ReadWholeFile( pFrom, from ) )
+		printf( "WEBOS splash: can't read %s\n", pFrom );
+	else if ( bOk &&
+		!( WebOS_ReadWholeFile( pTo, to ) && to.TellPut() == from.TellPut() && memcmp( to.Base(), from.Base(), from.TellPut() ) == 0 ) )
+	{
+		if ( WebOS_WriteFileAtomic( pTo, from.Base(), from.TellPut() ) )
+			printf( "WEBOS splash: %s for the next launch\n", pFrom );
+		else
+			printf( "WEBOS splash: can't write %s\n", pTo );
+	}
+	delete pJob;
+	pthread_mutex_unlock( &s_Mutex );
+	return NULL;
+}
+
+// Queues a splash job for background pszName: make splash_<name>.png if missing, and with bCopy put it over splash.png.
+static void WebOS_QueueSplash( const char *pszName, bool bCopy )
+{
+	char szFile[MAX_PATH];
+	V_snprintf( szFile, sizeof( szFile ), "splash_%s.png", pszName );
+	WebOSSplashJob_t *pJob = new WebOSSplashJob_t;
+	pJob->szTo[0] = 0;
+	if ( !WebOS_AppFile( pJob->szFrom, MAX_PATH, szFile ) || ( bCopy && !WebOS_AppFile( pJob->szTo, MAX_PATH, "splash.png" ) ) )
+	{
+		delete pJob;
+		return;
+	}
+	if ( access( pJob->szFrom, F_OK ) != 0 )	// not made yet: the thread makes it from the game's startup graphic
+	{
+		char szVTF[MAX_PATH];
+		V_snprintf( szVTF, sizeof( szVTF ), "materials/console/%s_widescreen.vtf", pszName );
+		if ( !g_pFullFileSystem->ReadFile( szVTF, "GAME", pJob->bg ) ||
+			!g_pFullFileSystem->ReadFile( "materials/console/startup_loading.vtf", "GAME", pJob->loading ) || !pJob->bg.TellPut() )
+		{
+			printf( "WEBOS splash: can't make %s: %s not found\n", szFile, pJob->bg.TellPut() ? "startup_loading.vtf" : szVTF );
+			delete pJob;
+			return;
+		}
+	}
+	else if ( !bCopy )
+	{
+		delete pJob;	// already made, nothing to copy
+		return;
+	}
+	pthread_t thread;
+	pthread_attr_t attr;
+	pthread_attr_init( &attr );
+	pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+	if ( pthread_create( &thread, &attr, WebOS_CopySplash, pJob ) != 0 )
+		delete pJob;
+	pthread_attr_destroy( &attr );
+}
+
+// called once the menu is on screen (engine/gl_shader.cpp, end of the start-up hold), and when a chapter unlocks
+void WebOS_UpdateSplash()
+{
+	s_bWebOSSplashReady = true;
+	char szName[MAX_PATH], szRoll[MAX_PATH];
+	CL_GetBackgroundLevelName( szName, sizeof( szName ), false );	// this launch's background, and the chapter count
+	if ( !WebOS_AppFile( szRoll, sizeof( szRoll ), "splash_chapter.txt" ) )
+		return;
+	{
+		char szDir[MAX_PATH];
+		V_strncpy( szDir, szRoll, sizeof( szDir ) );
+		V_StripFilename( szDir );
+		if ( access( szDir, W_OK ) != 0 )
+			return;	// read-only app directory
+	}
+	if ( s_nWebOSNumChapters > 1 && sv_unlockedchapters.GetInt() >= s_nWebOSNumChapters - 1 )
+	{
+		RandomSeed( Plat_MSTime() );
+		const int nNext = RandomInt( 1, s_nWebOSNumChapters );	// as CL_GetBackgroundLevelIndex would roll it
+		FILE *f = fopen( szRoll, "w" );
+		if ( f )
+		{
+			fprintf( f, "%d\n", nNext );
+			fclose( f );
+		}
+		const int nThisLaunch = g_iRandomChapterIndex;
+		g_iRandomChapterIndex = nNext;
+		CL_GetBackgroundLevelName( szName, sizeof( szName ), false );
+		g_iRandomChapterIndex = nThisLaunch;
+	}
+	else
+		unlink( szRoll );
+	WebOS_QueueSplash( szName, true );
+	// make the other backgrounds' pictures now too (once), so a later roll or unlock only has to copy
+	KeyValues *pChapters = new KeyValues( "chapters" );
+	if ( pChapters->LoadFromFile( g_pFileSystem, "scripts/ChapterBackgrounds.txt" ) )
+	{
+		CUtlVector< CUtlString > done;
+		done.AddToTail( szName );
+		for ( KeyValues *pKey = pChapters->GetFirstSubKey(); pKey; pKey = pKey->GetNextKey() )
+		{
+			const char *pBg = pKey->GetFirstSubKey() ? NULL : pKey->GetString();
+			if ( !pBg || !pBg[0] || done.Find( pBg ) >= 0 )
+				continue;
+			done.AddToTail( pBg );
+			WebOS_QueueSplash( pBg, false );
+		}
+	}
+	pChapters->deleteThis();
+}
+
+// a chapter unlocked in the game: the next launch's splash changes now, not one launch later
+static void WebOS_UnlockedChaptersChanged( IConVar *, const char *, float )
+{
+	if ( s_bWebOSSplashReady )
+		WebOS_UpdateSplash();
+}
+#endif
+
 void CL_CheckToDisplayStartupMenus( const CCommand &args )
 {
 	if ( CL_ShouldLoadBackgroundLevel( args ) )

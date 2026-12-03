@@ -873,6 +873,29 @@ void ComboBox::OnKeyCodeTyped(KeyCode code)
 {
 	bool alt = (input()->IsKeyDown(KEY_LALT) || input()->IsKeyDown(KEY_RALT));
 
+#ifdef PLATFORM_WEBOS
+	// TV remote / gamepad: left/right step through the items of a closed dropdown (up/down move between controls,
+	// see WebOS_DialogNav in Panel.cpp)
+	if ( !IsEditable() && !IsDropdownVisible() )
+	{
+		switch ( GetBaseButtonCode( code ) )
+		{
+		case KEY_LEFT:
+		case KEY_XBUTTON_LEFT:
+		case KEY_XSTICK1_LEFT:
+			MoveAlongMenuItemList( -1 );
+			return;
+		case KEY_RIGHT:
+		case KEY_XBUTTON_RIGHT:
+		case KEY_XSTICK1_RIGHT:
+			MoveAlongMenuItemList( 1 );
+			return;
+		default:
+			break;
+		}
+	}
+#endif
+
 	if (alt)
 	{
 		switch (code)

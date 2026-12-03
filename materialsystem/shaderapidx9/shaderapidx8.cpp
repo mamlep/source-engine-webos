@@ -4495,6 +4495,10 @@ ConVar pix_break_on_event( "pix_break_on_event", "" );
 
 void CShaderAPIDx8::BeginPIXEvent( unsigned long color, const char* szName )
 {
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSGpuTL )
+		WebOS_GpuTLMark( 1, szName );	// GPU job timeline (togl glthread.cpp)
+#endif
 #if ( defined( PIX_INSTRUMENTATION ) || defined( NVPERFHUD ) )
 	//LOCK_SHADERAPI();
 
@@ -4545,6 +4549,10 @@ void CShaderAPIDx8::BeginPIXEvent( unsigned long color, const char* szName )
 
 void CShaderAPIDx8::EndPIXEvent( void )
 {
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSGpuTL )
+		WebOS_GpuTLMark( 0, NULL );
+#endif
 #if ( defined( PIX_INSTRUMENTATION ) || defined( NVPERFHUD ) )
 	//LOCK_SHADERAPI();
 
@@ -4790,6 +4798,15 @@ double CShaderAPIDx8::CurrentTime() const
 //-----------------------------------------------------------------------------
 // Methods called by the transition table that use dynamic state...
 //-----------------------------------------------------------------------------
+// Portal 2 fast-clip fixes (decal bias here, oblique frustum in CommitFastClipPlane): on by default on webOS only,
+// other platforms keep upstream's behaviour unless the cvars are set
+#ifdef PLATFORM_WEBOS
+#define WEBOS_FASTCLIP_DEFAULT "1"
+#else
+#define WEBOS_FASTCLIP_DEFAULT "0"
+#endif
+static ConVar mat_fastclip_decal_noslopebias( "mat_fastclip_decal_noslopebias", WEBOS_FASTCLIP_DEFAULT, 0, "Fast clip: no slope-scaled depth bias for decals while the clip plane is in the projection matrix (from Portal 2)" );
+
 void CShaderAPIDx8::ApplyZBias( const ShadowState_t& shaderState )
 {
 	MaterialSystem_Config_t &config = ShaderUtil()->GetConfig();
@@ -4797,6 +4814,13 @@ void CShaderAPIDx8::ApplyZBias( const ShadowState_t& shaderState )
     float b = (config.m_SlopeScaleDepthBias_Normal != 0.0f) ? 1.0f / config.m_SlopeScaleDepthBias_Normal : 0.0f;
     float c = (config.m_DepthBias_Decal != 0.0f) ? 1.0f / config.m_DepthBias_Decal : 0.0f;
     float d = (config.m_DepthBias_Normal != 0.0f) ? 1.0f / config.m_DepthBias_Normal : 0.0f;
+
+	// Portal 2: no slope-scaled bias for decals while fast clip is on (with the clip plane folded into the projection the
+	// depth slope no longer reflects the surface's tilt; decals and overlays would show through portal views).
+	if ( m_DynamicState.m_FastClipEnabled && mat_fastclip_decal_noslopebias.GetBool() )
+	{
+		a = 0.0f;
+	}
 
 	// FIXME: No longer necessary; may be necessary if you want to use cat 4.3 drivers?
 	// GR - hack for R200
@@ -5531,6 +5555,51 @@ void CShaderAPIDx8::EnableClipPlane( int index, bool bEnable )
 	}
 }
 
+// Ported from the Portal 2 engine (CShaderAPIDx8, "NEW code path"):
+// Alternate oblique projection matrix code adapted from http://www.terathon.com/code/oblique.html
+// Fixes for D3D Z range adapted from this thread: http://www.gamedev.net/community/forums/topic.asp?topic_id=398719
+static inline float FastClipSgn( float a )
+{
+	if ( a > 0.0F ) return ( 1.0F );
+	if ( a < 0.0F ) return ( -1.0F );
+	return ( 0.0F );
+}
+
+// Clip plane must be in view space
+static void ApplyClipPlaneToProjectionMatrix( D3DXMATRIX &projMatrix, const Vector4D& clipPlane )
+{
+	Vector4D q;
+
+	// Invalid projection matrix. (Sometimes we get in here with an identity transform as the projection matrix)
+	if ( projMatrix._43 == 0.0f )
+	{
+		return;
+	}
+
+	// Calculate the clip-space corner point opposite the clipping plane
+	// as (sgn(clipPlane.x), sgn(clipPlane.y), 1, 1) and
+	// transform it into camera space by multiplying it
+	// by the inverse of the projection matrix
+
+	q.x = ( FastClipSgn( clipPlane.x ) + projMatrix._31 ) / projMatrix._11;
+	q.y = ( FastClipSgn( clipPlane.y ) + projMatrix._32 ) / projMatrix._22;
+	q.z = -1.0f;
+	q.w = ( 1.0f + projMatrix._33 ) / projMatrix._43;
+
+	// Calculate the scaled plane vector
+	Vector4D c = clipPlane;
+	c *= ( 1.0f / DotProduct4D( clipPlane, q ) );
+
+	// Replace the third row of the projection matrix
+	projMatrix._13 = c.x;
+	projMatrix._23 = c.y;
+	projMatrix._33 = c.z;
+	projMatrix._43 = c.w;
+}
+
+ConVar mat_fastclip_min_dist( "mat_fastclip_min_dist", "0.25", 0, "Fast clip (Portal 2 algorithm): keep the clip plane at least this far from the eye (0 = off)" );
+ConVar mat_alternatefastclipalgorithm( "mat_alternatefastclipalgorithm", WEBOS_FASTCLIP_DEFAULT, 0, "Fast clip (clip plane folded into the projection matrix): 1 = Portal 2's oblique frustum, 0 = the original Z-row replacement" );
+
 //-----------------------------------------------------------------------------
 // Recomputes the fast-clip plane matrices based on the current fast-clip plane
 //-----------------------------------------------------------------------------
@@ -5557,6 +5626,40 @@ void CShaderAPIDx8::CommitFastClipPlane( )
 
 	D3DXMatrixInverse( &viewToProjInv, NULL, &viewToProj );
 	D3DXMatrixTranspose( &viewToProjInvTrans, &viewToProjInv ); 
+
+	if ( mat_alternatefastclipalgorithm.GetBool() )
+	{
+		// NEW code path (Portal 2)
+		D3DXPLANE planeNew;
+		D3DXPlaneNormalize( &planeNew, &m_DynamicState.m_FastClipPlane );
+		D3DXVECTOR4 clipPlaneNew( planeNew.a, planeNew.b, planeNew.c, planeNew.d );
+
+		// transform clip plane into view space
+		D3DXVec4Transform( &clipPlaneNew, &clipPlaneNew, &worldToViewInvTrans );
+
+		{
+			// The oblique frustum (the clip plane becomes the near plane) needs the eye on the plane's negative side
+			// (normalised plane: w = the eye's signed distance). Portal puts the plane half a unit behind the exit
+			// portal, so a camera within that distance of the entry portal is on the kept side and the projection flips
+			// (geometry from behind the exit portal covers the view). In that case move the plane to just in front of
+			// the eye.
+			const float flMin = mat_fastclip_min_dist.GetFloat();
+			if ( flMin > 0.0f && clipPlaneNew.w > -flMin && clipPlaneNew.w < 1.0f )	// only near the plane; a plane far from the eye (water etc.) is left alone
+			{
+				static int s_nLog = 0;
+				if ( ++s_nLog <= 20 )
+					printf( "FASTCLIP eye %.3f from the clip plane on the kept side: plane moved to %.2f in front of it\n", clipPlaneNew.w, flMin );
+				clipPlaneNew.w = -flMin;
+			}
+		}
+
+		m_CachedFastClipProjectionMatrix = GetTransform( MATERIAL_PROJECTION );
+		ApplyClipPlaneToProjectionMatrix( m_CachedFastClipProjectionMatrix, Vector4D( clipPlaneNew.x, clipPlaneNew.y, clipPlaneNew.z, clipPlaneNew.w ) );
+
+		// Update the cached polyoffset matrix (with clip) too:
+		ComputePolyOffsetMatrix( m_CachedFastClipProjectionMatrix, m_CachedFastClipPolyOffsetProjectionMatrix );
+		return;
+	}
 
 	D3DXPLANE plane;
 	D3DXPlaneNormalize( &plane, &m_DynamicState.m_FastClipPlane );
@@ -5649,8 +5752,14 @@ void CShaderAPIDx8::EnableFastClip( bool bEnable )
 
 		m_DynamicState.m_FastClipEnabled = bEnable;
 
-		m_DynamicState.m_TransformChanged[MATERIAL_PROJECTION] |= 
+		m_DynamicState.m_TransformChanged[MATERIAL_PROJECTION] |=
 			STATE_CHANGED_VERTEX_SHADER | STATE_CHANGED_FIXED_FUNCTION;
+
+		// the decal depth bias depends on fast clip being on (see ApplyZBias): refresh it for the material in use
+		if ( mat_fastclip_decal_noslopebias.GetBool() && m_TransitionTable.CurrentShadowState() )
+		{
+			ApplyZBias( *m_TransitionTable.CurrentShadowState() );
+		}
 	}
 }
 
@@ -12383,6 +12492,9 @@ void CShaderAPIDx8::Bind( IMaterial* pMaterial )
 		}
 #endif
 		m_pMaterial = pMatInt;
+#ifdef PLATFORM_WEBOS
+		g_pWebOSBoundMaterial = pMatInt ? pMatInt->GetName() : NULL;
+#endif
 
 #if ( defined( PIX_INSTRUMENTATION ) || defined( NVPERFHUD ) )
 		PIXifyName( s_pPIXMaterialName, sizeof( s_pPIXMaterialName ), m_pMaterial->GetName() );

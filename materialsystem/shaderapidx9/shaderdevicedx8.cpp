@@ -1071,6 +1071,12 @@ bool CShaderDeviceMgrDx8::ComputeCapsFromD3D( HardwareCaps_t *pCaps, int nAdapte
 		pCaps->m_SupportsSRGB && 
 		!IsX360();
 
+#ifdef PLATFORM_WEBOS
+	printf( "WEBOS hdrcaps: ps20=%d vs20=%d sm30=%d int16tex=%d f16tex=%d f16rt=%d srgb=%d -> intHDR=%d floatHDR=%d\n",
+		(int)pCaps->m_SupportsPixelShaders_2_0, (int)pCaps->m_SupportsVertexShaders_2_0, (int)pCaps->m_SupportsShaderModel_3_0,
+		(int)bSupportsInteger16Textures, (int)bSupportsFloat16Textures, (int)bSupportsFloat16RenderTargets, (int)pCaps->m_SupportsSRGB,
+		(int)bSupportsIntegerHDR, (int)bSupportsFloatHDR );
+#endif
 	pCaps->m_MaxHDRType = HDR_TYPE_NONE;
 	if ( bSupportsFloatHDR )
 		pCaps->m_MaxHDRType = HDR_TYPE_FLOAT;
@@ -3359,6 +3365,7 @@ void CShaderDeviceDx8::RefreshFrontBufferNonInteractive()
 //-----------------------------------------------------------------------------
 void CShaderDeviceDx8::Present()
 {
+	WEBOS_PHASE( "RT Present (render thread)" );
 	LOCK_SHADERAPI();
 
 	// need to flush the dynamic buffer

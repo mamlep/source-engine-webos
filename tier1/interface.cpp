@@ -40,6 +40,20 @@
 #include <sys/stat.h>
 #endif
 
+#if defined( PLATFORM_WEBOS ) && defined( __GNUC__ ) && !defined( __clang__ ) && __GNUC__ >= 14
+// GCC 14+ calls __cxa_call_terminate (CXXABI_1.3.15) when an exception leaves a noexcept function. The TV
+// firmware's libstdc++ lacks it, so dlopen would fail. A hidden copy in every module (tier1 is linked into all) keeps
+// the reference out of the dynamic symbol table; like libsupc++'s, it catches the exception and terminates.
+#include <exception>
+extern "C" void *__cxa_begin_catch( void * ) throw();
+extern "C" __attribute__(( visibility( "hidden" ) )) void __cxa_call_terminate( void *pException ) throw()
+{
+	if ( pException )
+		__cxa_begin_catch( pException );
+	std::terminate();
+}
+#endif
+
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
@@ -367,7 +381,16 @@ CSysModule *Sys_LoadModule( const char *pModuleName, Sys_Flags flags /* = SYS_NO
 		}
 
 #elif defined( POSIX )
-		if( !foundLibraryWithPrefix(szAbsoluteModuleName, sizeof(szAbsoluteModuleName), szCwd, pModuleName) )
+#ifdef PLATFORM_WEBOS
+		// APP_LIB_PATH (set by the webOS launcher): the binaries live in the app dir, apart from the game data
+		const char *libPath = getenv("APP_LIB_PATH");
+		bool bFoundInLibPath = libPath && *libPath
+			&& foundLibraryWithPrefix(szAbsoluteModuleName, sizeof(szAbsoluteModuleName), libPath, pModuleName);
+#else
+		const bool bFoundInLibPath = false;
+#endif
+
+		if( !bFoundInLibPath && !foundLibraryWithPrefix(szAbsoluteModuleName, sizeof(szAbsoluteModuleName), szCwd, pModuleName) )
 		{
 			Warning("Can't find module - %s\n", pModuleName);
 			return reinterpret_cast<CSysModule *>(hDLL);

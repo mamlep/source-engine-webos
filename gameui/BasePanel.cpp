@@ -1600,12 +1600,14 @@ CGameMenu *CBasePanel::RecursiveLoadGameMenu(KeyValues *datafile)
 {
 	CGameMenu *menu = new CGameMenu(this, datafile->GetName());
 
+#ifndef PLATFORM_WEBOS // the fork adds a CONSOLE entry for touch devices; on a TV it just sits above New Game
 	wchar_t *pString = g_pVGuiLocalize->Find( "#GameUI_Console" );
 
 	if( pString )
 		menu->AddMenuItem("Console", V_wcsupr(pString), "OpenConsole", this);
 	else
 		menu->AddMenuItem("Console", "CONSOLE", "OpenConsole", this);
+#endif
 
 	bool bFoundServerBrowser = false;
 
@@ -1679,6 +1681,23 @@ void CBasePanel::RunFrame()
 		}
 	}
 
+#ifdef PLATFORM_WEBOS
+	// The background and menu fades run on the wall clock. Shift them by the length of a long frame (the menu map's
+	// first frame holds the shader warm-up and is not presented) so they play on screen instead of finishing unseen.
+	// Runs before UpdateBackgroundState starts new fades, so a long gap between calls (time in a level) only shifts
+	// fades that have already finished.
+	static float s_flLastFrameTime = 0.0f;
+	const float frametime = engine->Time();
+	const float flFrameLength = frametime - s_flLastFrameTime;
+	if ( s_flLastFrameTime > 0.0f && flFrameLength > 0.25f )
+	{
+		m_flTransitionStartTime += flFrameLength;
+		m_flTransitionEndTime += flFrameLength;
+		m_flFadeMenuStartTime += flFrameLength;
+		m_flFadeMenuEndTime += flFrameLength;
+	}
+	s_flLastFrameTime = frametime;
+#endif
 	UpdateBackgroundState();
 
 	if ( !m_bPlatformMenuInitialized )

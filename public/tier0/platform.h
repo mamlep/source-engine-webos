@@ -17,6 +17,10 @@
 #define COMPILER_GCC 1
 #endif
 
+#if defined( PLATFORM_WEBOS ) && defined( __linux__ )
+#include <features.h> // defines __GLIBC__ before anything else is included (other platforms keep upstream's behaviour)
+#endif
+
 #ifdef __GLIBC__
 #define PLATFORM_GLIBC 1
 #endif
@@ -1209,6 +1213,79 @@ PLATFORM_INTERFACE bool				Plat_IsInBenchmarkMode();
 PLATFORM_INTERFACE double			Plat_FloatTime();		// Returns time in seconds since the module was loaded.
 PLATFORM_INTERFACE uint32			Plat_MSTime();			// Time in milliseconds.
 PLATFORM_INTERFACE uint64			Plat_USTime();			// Time in microseconds.
+// webOS diagnostics and cross-module state (platform_posix.cpp). Other platforms get inert stubs, so callers need
+// no #ifdef. Hitch attribution: counters of the work that can stall a frame, and the names of recently opened files;
+// WebOS_HitchReport prints what happened in a slow frame (called from engine/host.cpp).
+enum { WEBOS_HITCH_LINKS, WEBOS_HITCH_LINK_US, WEBOS_HITCH_TEXUP_KB, WEBOS_HITCH_OPENS, WEBOS_HITCH_READ_KB,
+	WEBOS_HITCH_FS_MAIN_US, WEBOS_HITCH_SHADER_CREATES, WEBOS_HITCH_SHADER_CREATE_US, WEBOS_HITCH_PAIR_US, WEBOS_HITCH_COUNTERS = 9 };
+#ifndef PLATFORM_WEBOS
+static const bool g_bWebOSPhases = false;
+static double g_WebOSTraceVals[8];
+inline void WebOS_TraceRecord( int nStream, double t, float a, float b, float c ) {}
+inline void WebOS_TraceDump( int nFrames ) {}
+inline void WebOS_PhaseAdd( const char *pName, double flSeconds ) {}
+inline void WebOS_PhaseReport( int nFrames ) {}
+inline void WebOS_HitchAdd( int nCounter, int nAmount ) {}
+static int g_nWebOSPortalViews;
+static int g_nWebOSPrelinkSeq;
+static int g_nWebOSWarmDone;
+static int g_nWebOSGpuTL;
+static unsigned int g_nWebOSWinFBO;
+static float g_flWebOSWLMWait[4];
+static const char *g_pWebOSBoundMaterial;
+inline void WebOS_HitchNoteFile( const char *pName ) {}
+inline void WebOS_HitchReport( double flFrameStart, double flFrameEnd ) {}
+#else
+// shader prelinking: engine/gl_screen.cpp bumps the sequence number (after writing the map name) when a level load
+// ends; the GL layer (dxabstract.cpp, Present) then links the pairs recorded for that map
+PLATFORM_INTERFACE volatile int		g_nWebOSPrelinkSeq;
+// 1 once the material warm-up of the current level has been drawn (engine gl_matsysiface.cpp); togl then logs
+// every shader pair still made ("WARM miss")
+PLATFORM_INTERFACE volatile int		g_nWebOSWarmDone;
+// 1 while the GPU job timeline records (togl glthread.cpp, /tmp/gputl): render-pass markers are only sent then
+PLATFORM_INTERFACE volatile int		g_nWebOSGpuTL;
+// wl_mali presentation (appframework/webos_wlmali.inl): GL framebuffer 0 is virtual; the GL thread binds this FBO
+// (the current compositor buffer) instead. 0 = normal window surface.
+PLATFORM_INTERFACE volatile unsigned int	g_nWebOSWinFBO;
+// wl_mali presentation waits of the last frame, ms: [0] GL thread waiting for a free buffer, [1] present thread
+// waiting for the GPU fence, [2] for the compositor frame callback and the paced slot, [3] frames queued at the last present
+PLATFORM_INTERFACE volatile float	g_flWebOSWLMWait[4];
+// wl_mali present pacing (engine webos_panelrate.cpp sets it every frame, the present thread reads it), seconds:
+// [0] slot (one flip of the graphics plane), [1] least time between presents (0 = none)
+PLATFORM_INTERFACE volatile float	g_flWebOSPresentPacing[2];
+// exported video window over the game's surface, for media played through the media server (engine
+// webos_panelrate.cpp); set when the presentation makes it itself (wl_mali), NULL = SDL's exported windows.
+// Main thread. Create returns the compositor's window id (valid until Destroy), NULL on failure.
+PLATFORM_INTERFACE const char *		( *g_pfnWebOSCreateVideoWindow )( int nVideoW, int nVideoH );
+PLATFORM_INTERFACE void				( *g_pfnWebOSDestroyVideoWindow )( const char *pWindowId );
+// the material bound for drawing (shaderapidx9 CShaderAPIDx8::Bind), for diagnostics
+PLATFORM_INTERFACE const char *volatile	g_pWebOSBoundMaterial;
+// portal views rendered this frame (client PortalRender.cpp counts, engine host.cpp records and resets)
+PLATFORM_INTERFACE volatile int		g_nWebOSPortalViews;
+PLATFORM_INTERFACE void				WebOS_HitchAdd( int nCounter, int nAmount );
+PLATFORM_INTERFACE void				WebOS_HitchNoteFile( const char *pName );
+PLATFORM_INTERFACE void				WebOS_HitchReport( double flFrameStart, double flFrameEnd );
+// per-frame trace rings, dumped by WebOS_TraceDump. Streams: 0 main, 1 render, 2 GL thread, 3 eye position,
+// 4 view angles, 5 misc; one writer thread per stream. g_WebOSTraceVals: scratch values handed between modules.
+PLATFORM_INTERFACE double			g_WebOSTraceVals[8];
+PLATFORM_INTERFACE void				WebOS_TraceRecord( int nStream, double t, float a, float b, float c );
+PLATFORM_INTERFACE void				WebOS_TraceDump( int nFrames );
+// flat inclusive phase timers (WEBOS_PHASE, any thread), active while /tmp/phases exists (see WebOS_PhaseReport)
+PLATFORM_INTERFACE bool				g_bWebOSPhases;
+PLATFORM_INTERFACE void				WebOS_PhaseAdd( const char *pName, double flSeconds );
+PLATFORM_INTERFACE void				WebOS_PhaseReport( int nFrames );
+#endif
+class CWebOSPhase
+{
+public:
+	CWebOSPhase( const char *pName ) : m_pName( pName ), m_flStart( g_bWebOSPhases ? Plat_FloatTime() : 0.0 ) {}
+	~CWebOSPhase() { if ( m_flStart != 0.0 ) WebOS_PhaseAdd( m_pName, Plat_FloatTime() - m_flStart ); }
+private:
+	const char *m_pName;
+	double m_flStart;
+};
+#define WEBOS_PHASE( name ) CWebOSPhase webosPhase_( name )
+
 PLATFORM_INTERFACE char *			Plat_ctime( const time_t *timep, char *buf, size_t bufsize );
 PLATFORM_INTERFACE void				Plat_GetModuleFilename( char *pOut, int nMaxBytes );
 

@@ -22,6 +22,11 @@
 #include "togl/rendermechanism.h"
 #endif
 
+#ifdef PLATFORM_WEBOS
+#include "renderparm.h"
+#include <unistd.h>
+#endif
+
 // NOTE: This must be the last file included!!!
 #include "tier0/memdbgon.h"
 
@@ -2400,23 +2405,49 @@ void CMatRenderContext::DrawClearBufferQuad( unsigned char r, unsigned char g, u
 
 	float flDepth = GetMaterialSystem()->GetConfig().bReverseDepth ? 0.0f : 1.0f;
 
+	//1.1 instead of 1.0 to fix small borders around the edges in full screen with anti-aliasing enabled
+	float flX0 = -1.1f, flY0 = -1.1f, flX1 = 1.1f, flY1 = 1.1f;
+#ifdef PLATFORM_WEBOS
+	{
+		// Confined to a screen rectangle (a portal's stencil passes only affect its hole): the same pixels change, the
+		// GPU shades only that area. Geometry, not a scissor: with libmali r46p0 a sequence of scissored
+		// depth/stencil passes let a portal view's glass show outside the portal.
+		const Vector vMin = GetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MIN );
+		if ( vMin.z > 0.5f )
+		{
+			const Vector vMax = GetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MAX );
+			flX0 = vMin.x; flY0 = vMin.y; flX1 = vMax.x; flY1 = vMax.y;
+			// diagnostic: the confined quad's rectangle in the game log while the draw logger runs (/tmp/drawlog,
+			// polled once a second)
+			static double s_flNextDrawLogPoll = 0;
+			static bool s_bDrawLog = false;
+			if ( Plat_FloatTime() >= s_flNextDrawLogPoll )
+			{
+				s_flNextDrawLogPoll = Plat_FloatTime() + 1.0;
+				s_bDrawLog = access( "/tmp/drawlog", F_OK ) == 0;
+			}
+			if ( s_bDrawLog )
+				printf( "CLEARQUAD %.4f rect %.3f,%.3f - %.3f,%.3f\n", Plat_FloatTime(), flX0, flY0, flX1, flY1 );
+		}
+	}
+#endif
+
 	CMeshBuilder meshBuilder;
 	meshBuilder.Begin( pMesh, MATERIAL_QUADS, 1 );
 
-	//1.1 instead of 1.0 to fix small borders around the edges in full screen with anti-aliasing enabled
-	meshBuilder.Position3f( -1.1f, -1.1f, flDepth );
+	meshBuilder.Position3f( flX0, flY0, flDepth );
 	meshBuilder.Color4ub( r, g, b, a );
 	meshBuilder.AdvanceVertex();
 
-	meshBuilder.Position3f( -1.1f, 1.1f, flDepth );
+	meshBuilder.Position3f( flX0, flY1, flDepth );
 	meshBuilder.Color4ub( r, g, b, a );
 	meshBuilder.AdvanceVertex();
 
-	meshBuilder.Position3f( 1.1f, 1.1f, flDepth );
+	meshBuilder.Position3f( flX1, flY1, flDepth );
 	meshBuilder.Color4ub( r, g, b, a );
 	meshBuilder.AdvanceVertex();
 
-	meshBuilder.Position3f( 1.1f, -1.1f, flDepth );
+	meshBuilder.Position3f( flX1, flY0, flDepth );
 	meshBuilder.Color4ub( r, g, b, a );
 	meshBuilder.AdvanceVertex();
 

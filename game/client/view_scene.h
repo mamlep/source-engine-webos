@@ -47,7 +47,15 @@ inline void UpdateRefractTexture( int x, int y, int w, int h, bool bForceUpdate 
 
 	CMatRenderContextPtr pRenderContext( materials );
 	ITexture *pTexture = GetPowerOfTwoFrameBufferTexture();
-	if ( IsPC() || bForceUpdate || g_bAllowMultipleRefractUpdatesPerScenePerFrame || (gpGlobals->framecount != g_viewscene_refractUpdateFrame) )
+#ifdef PLATFORM_WEBOS
+	// Tile-based GPU: every mid-frame framebuffer copy makes Mali write out and reload the whole
+	// frame (~2 ms each). Use the console rule: one refract copy per scene instead of one per
+	// refracting draw (each portal view asked for its own).
+	const bool bEveryTime = false;
+#else
+	const bool bEveryTime = IsPC();
+#endif
+	if ( bEveryTime || bForceUpdate || g_bAllowMultipleRefractUpdatesPerScenePerFrame || (gpGlobals->framecount != g_viewscene_refractUpdateFrame) )
 	{
 		// forced or only once per frame 
 		Rect_t rect;

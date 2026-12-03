@@ -668,6 +668,21 @@ float CInput::Joystick_GetYaw( void )
 //-----------------------------------------------------------------------------
 void CInput::JoyStickMove( float frametime, CUserCmd *cmd )
 {
+#if defined( PLATFORM_WEBOS )
+	{
+		// The controller is detected before the "joystick" cvar exists, and the config is never written because webOS
+		// kills the game, so the cvar stays at its default 0. On the TV the controller is the input: enable it once
+		// per connection.
+		static bool s_bWebOSJoyEnabled = false;
+		const bool bHave = inputsystem->GetJoystickCount() > 0;
+		if ( bHave && !s_bWebOSJoyEnabled && !in_joystick.GetBool() )
+		{
+			in_joystick.SetValue( 1 );
+			Msg( "webOS: controller present, joystick input enabled\n" );
+		}
+		s_bWebOSJoyEnabled = bHave;
+	}
+#endif
 	// complete initialization if first time in ( needed as cvars are not available at initialization time )
 	if ( !m_fJoystickAdvancedInit )
 	{

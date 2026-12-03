@@ -20,6 +20,9 @@
 #include "tier0/vprof.h"
 
 #include "proxyentity.h"
+#ifdef PLATFORM_WEBOS
+#include <dlfcn.h>
+#endif
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -542,6 +545,38 @@ public:
 	void DisplayHistogram( void );
 
 	void UpdateLuminanceRanges( void );
+
+#ifdef PLATFORM_WEBOS
+	// GLES has no pixel-counting occlusion queries, so the buckets are filled from pixel samples of the frame
+	// that the GL layer reads back: nFine bins, uniform in luminance^(1/1.5), the bucket spacing of the "new"
+	// algorithm. Everything downstream is the stock code.
+	bool WebOS_SetHistogram( const int *pFine, int nFine )
+	{
+		UpdateLuminanceRanges();
+		if ( mat_tonemap_algorithm.GetInt() != 1 )
+			return false;
+		const int nBuckets = N_LUMINANCE_RANGES_NEW - 1;
+		int nTotal = 0;
+		for ( int i = 0; i < nFine; i++ )
+			nTotal += pFine[i];
+		if ( nTotal <= 0 || ( nFine % nBuckets ) != 0 )
+			return false;
+		const int nPer = nFine / nBuckets;
+		for ( int b = 0; b <= nBuckets; b++ )
+		{
+			int n = 0;
+			if ( b == nBuckets )
+				n = nTotal;	// the last bucket counts every pixel
+			else
+				for ( int i = 0; i < nPer; i++ )
+					n += pFine[b * nPer + i];
+			CurHistogram[b].m_npixels_in_range = n;
+			CurHistogram[b].m_npixels = nTotal;
+			CurHistogram[b].m_state = HESTATE_QUERY_DONE;
+		}
+		return true;
+	}
+#endif
 
 	CLuminanceHistogramSystem(void)
 	{
@@ -1115,6 +1150,10 @@ void CLuminanceHistogramSystem::DisplayHistogram( void )
 
 
 static CLuminanceHistogramSystem g_HDR_HistogramSystem;
+#ifdef PLATFORM_WEBOS
+static ConVar webos_hdr_exposure( "webos_hdr_exposure", "1.0", FCVAR_ARCHIVE, "webOS: fixed HDR exposure target (used with webos_hdr_autoexposure 0, or until the GL layer has a histogram)" );
+static ConVar webos_hdr_autoexposure( "webos_hdr_autoexposure", "1", FCVAR_ARCHIVE, "webOS: HDR exposure. 1 = the engine's own auto-exposure on a histogram of frame pixel samples, 0 = fixed webos_hdr_exposure" );
+#endif
 
 static float s_MovingAverageToneMapScale[10] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
 static int s_nInAverage = 0;
@@ -1349,6 +1388,10 @@ void CEnginePostMaterialProxy::SetupEnginePostMaterialTextureTransform( const Ve
 	s_vBloomUVTransform[3]	= uvScale.y;
 }
 
+#ifdef PLATFORM_WEBOS
+// set around the one call that must use the opaque combined material even for bloom alone (fused window pass)
+static bool s_bWebOSForceEnginePost = false;
+#endif
 IMaterial * CEnginePostMaterialProxy::SetupEnginePostMaterial(	const Vector4D & fullViewportBloomUVs, const Vector4D & fullViewportFBUVs, const Vector2D & destTexSize,
 																bool bPerformSoftwareAA, bool bPerformBloom, bool bPerformColCorrect, float flAAStrength )
 {
@@ -1359,7 +1402,11 @@ IMaterial * CEnginePostMaterialProxy::SetupEnginePostMaterial(	const Vector4D & 
 
 	SetupEnginePostMaterialAA( bPerformSoftwareAA, flAAStrength );
 
+#ifdef PLATFORM_WEBOS
+	if ( bPerformSoftwareAA || bPerformColCorrect || s_bWebOSForceEnginePost )
+#else
 	if ( bPerformSoftwareAA || bPerformColCorrect )
+#endif
 	{
 		SetupEnginePostMaterialTextureTransform( fullViewportBloomUVs, fullViewportFBUVs, destTexSize );
 		return materials->FindMaterial( "dev/engine_post", TEXTURE_GROUP_OTHER, true);
@@ -1598,6 +1645,82 @@ static void Generate8BitBloomTexture( IMatRenderContext *pRenderContext, float f
 	pRenderContext->PopRenderTargetAndViewport();
 }
 
+#ifdef PLATFORM_WEBOS
+// A hook into the GL layer (togl: glmgr.cpp, dxabstract.cpp), found by name. NULL until the GL layer offers it:
+// nothing before its first present, and nCap names a capability the hook depends on (see WebOS_GL_HookCaps).
+static void *WebOS_GLHook( const char *pName, int nCap = 0 )
+{
+	static void *s_hTogl = NULL;
+	static int ( *s_pCaps )() = NULL;
+	static bool s_bTried = false;
+	if ( !s_bTried )
+	{
+		s_bTried = true;
+		s_hTogl = dlopen( "libtogl.so", RTLD_NOW | RTLD_NOLOAD );	// already loaded: this only fetches its handle
+		if ( s_hTogl )
+			s_pCaps = ( int (*)() )dlsym( s_hTogl, "WebOS_GL_HookCaps" );
+		if ( !s_pCaps )
+			printf( "WEBOS: GL layer hooks not found (%s), bloom and the final pass take the copying paths\n", s_hTogl ? "no WebOS_GL_HookCaps" : "libtogl.so not loaded" );
+	}
+	const int nNeed = 1 | nCap;
+	if ( !s_pCaps || ( s_pCaps() & nNeed ) != nNeed )
+		return NULL;
+	return dlsym( s_hTogl, pName );
+}
+// run a GL-layer function on the thread that owns the GL context, in order with the other render calls
+static void WebOS_QueueGLFn( IMatRenderContext *pRenderContext, void ( *pFn )() )
+{
+	ICallQueue *pQueue = pRenderContext->GetCallQueue();
+	if ( pQueue )
+		pQueue->QueueCall( pFn );
+	else
+		pFn();
+}
+#endif
+
+// Copy of the finished scene for post-processing.
+// webOS (tile-based GPU): nothing after this point reads the scene depth or stencil (the HUD clears them
+// first). Drop them before the copy ends the render pass, so Mali does not write them out, and clear them
+// after it, so it does not read them back when drawing resumes.
+static void WebOS_UpdateScreenEffectTextureAfterScene( IMatRenderContext *pRenderContext, int x, int y, int w, int h, bool bSceneDone )
+{
+#ifdef PLATFORM_WEBOS
+	static void ( *s_pDiscard )() = NULL;
+	if ( !s_pDiscard )
+		s_pDiscard = ( void (*)() )WebOS_GLHook( "WebOS_GL_DiscardDepthStencil", 2 );
+	const bool bDiscard = s_pDiscard && bSceneDone && x == 0 && y == 0;
+	if ( bDiscard )
+		WebOS_QueueGLFn( pRenderContext, s_pDiscard );
+	UpdateScreenEffectTexture( 0, x, y, w, h, true );
+	if ( bDiscard )
+		pRenderContext->ClearBuffers( false, true, true );
+#else
+	UpdateScreenEffectTexture( 0, x, y, w, h, true );
+#endif
+}
+
+#ifdef PLATFORM_WEBOS
+// Bloom without the full-screen copy: the GL layer lets _rt_FullFrameFB stand for the back buffer texture while
+// the bloom texture is generated (see IDirect3DDevice9::StretchRect, "frame alias"). Only usable when the final
+// pass is the additive dev/bloomadd (no colour correction or software AA, which read the copy while drawing
+// into the back buffer).
+static ConVar webos_bloom_direct( "webos_bloom_direct", "1", 0, "webOS: bloom samples the frame directly instead of a copy of it" );
+static ConVar webos_window_pass( "webos_window_pass", "1", 0, "webOS: final pass (bloom add, HUD) goes straight into the window surface. 1 = scene copied to the window first, 2 = scene and bloom combined by one opaque quad (experimental: picture comes out too bright), 0 = off" );
+static bool WebOS_FrameAlias( IMatRenderContext *pRenderContext, bool bBegin )
+{
+	static void ( *s_pBegin )() = NULL, ( *s_pEnd )() = NULL;
+	if ( !s_pBegin || !s_pEnd )
+	{
+		s_pBegin = ( void (*)() )WebOS_GLHook( "WebOS_GL_FrameAliasBegin" );
+		s_pEnd = ( void (*)() )WebOS_GLHook( "WebOS_GL_FrameAliasEnd" );
+		if ( !s_pBegin || !s_pEnd )
+			return false;
+	}
+	WebOS_QueueGLFn( pRenderContext, bBegin ? s_pBegin : s_pEnd );
+	return true;
+}
+#endif
+
 static void DoPreBloomTonemapping( IMatRenderContext *pRenderContext, int nX, int nY, int nWidth, int nHeight, float flAutoExposureMin, float flAutoExposureMax )
 {
 	// Update HDR histogram before bloom
@@ -1605,17 +1728,49 @@ static void DoPreBloomTonemapping( IMatRenderContext *pRenderContext, int nX, in
 	{
 		tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
+#ifndef PLATFORM_WEBOS	// nothing below reads the copy on webOS; the bloom pass makes it (or aliases it) when needed
 		if ( s_bScreenEffectTextureIsUpdated == false )
 		{
 			// FIXME: nX/nY/nWidth/nHeight are used here, but the equivalent parameters are ignored in Generate8BitBloomTexture
 			UpdateScreenEffectTexture( 0, nX, nY, nWidth, nHeight, true );
 			s_bScreenEffectTextureIsUpdated = true;
 		}
+#endif
 
+#ifdef PLATFORM_WEBOS
+		// GLES occlusion queries only answer "any samples passed", so the stock histogram (one query per bucket)
+		// cannot measure the scene. Its queries are skipped; the buckets come from the GL layer's pixel samples
+		// (webos_hdr_autoexposure 1) or a fixed target is used, clamped by the map's env_tonemap_controller below.
+		if ( mat_dynamic_tonemapping.GetInt() || mat_show_histogram.GetInt() )
+		{
+			float flTargetScalar = webos_hdr_exposure.GetFloat();
+			if ( webos_hdr_autoexposure.GetInt() == 1 )
+			{
+				typedef int ( *LumaHistFn_t )( int *, float, float, int );
+				static LumaHistFn_t s_pHistFn = NULL;
+				static int s_nLastHistSeq = 0;
+				static bool s_bHaveHist = false;
+				if ( !s_pHistFn )
+					s_pHistFn = (LumaHistFn_t)WebOS_GLHook( "WebOS_GL_GetLumaHist" );
+				if ( s_pHistFn )
+				{
+					int hist[256];
+					int nSeq = s_pHistFn( hist, mat_exposure_center_region_x.GetFloat(), mat_exposure_center_region_y.GetFloat(), s_nLastHistSeq );
+					if ( nSeq && nSeq != s_nLastHistSeq )
+					{
+						s_nLastHistSeq = nSeq;
+						s_bHaveHist = g_HDR_HistogramSystem.WebOS_SetHistogram( hist, 256 );
+					}
+				}
+				if ( s_bHaveHist && mat_tonemap_algorithm.GetInt() == 1 )
+					flTargetScalar = g_HDR_HistogramSystem.GetTargetTonemapScalar();
+			}
+#else
 		g_HDR_HistogramSystem.Update();
 		if ( mat_dynamic_tonemapping.GetInt() || mat_show_histogram.GetInt() )
 		{
 			float flTargetScalar = g_HDR_HistogramSystem.GetTargetTonemapScalar();
+#endif
 			float flTargetScalarClamped = MAX( flAutoExposureMin, MIN( flAutoExposureMax, flTargetScalar ) );
 			flTargetScalarClamped = MAX( 0.001f, flTargetScalarClamped ); // Don't let this go to 0!
 			if ( mat_dynamic_tonemapping.GetInt() )
@@ -2215,6 +2370,7 @@ static ConVar mat_postprocess_y( "mat_postprocess_y", "1" );
 
 void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, bool bPostVGui )
 {
+	WEBOS_PHASE( "view PostProcessing" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
 	CMatRenderContextPtr pRenderContext( materials );
@@ -2343,18 +2499,49 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 
 				ITexture *dest_rt1 = materials->FindTexture( "_rt_SmallFB1", TEXTURE_GROUP_RENDER_TARGET );
 
+				bool bFrameAlias = false;
 				if ( !s_bScreenEffectTextureIsUpdated )
 				{
+#ifdef PLATFORM_WEBOS
+					bFrameAlias = webos_bloom_direct.GetBool() && bPerformBloom && !bPerformSoftwareAA && !bPerformColCorrect && !bPostVGui
+						&& x == 0 && y == 0 && w == nSrcWidth && h == nSrcHeight && WebOS_FrameAlias( pRenderContext, true );
+#endif
 					// NOTE: UpdateScreenEffectTexture() uses StretchRect, so _rt_FullFrameFB is always 100%
 					//		 filled, even when the viewport is not fullscreen (e.g. with 'mat_viewportscale 0.5')
-					UpdateScreenEffectTexture( 0, x, y, w, h, true );
-					s_bScreenEffectTextureIsUpdated = true;
+					WebOS_UpdateScreenEffectTextureAfterScene( pRenderContext, x, y, w, h, !bPostVGui );
+					s_bScreenEffectTextureIsUpdated = !bFrameAlias;
 				}
 
 				if ( bPerformBloom )
 				{
 					Generate8BitBloomTexture( pRenderContext, flBloomScale, x, y, w, h );
 				}
+#ifdef PLATFORM_WEBOS
+				bool bWinFused = false;
+				if ( bFrameAlias )
+				{
+					// The scene is complete: bloom add, HUD and menus are drawn straight into the window surface.
+					// Fused (webos_window_pass 2): the bloom add is done by the opaque dev/engine_post quad, which reads
+					// the scene (still aliased to the back buffer texture) and adds bloom in one pass, so the GL layer
+					// neither copies the scene to the window nor clears its alpha afterwards.
+					static void ( *s_pWinPass )() = NULL, ( *s_pWinPassFused )() = NULL;
+					if ( !s_pWinPass )
+					{
+						s_pWinPass = ( void (*)() )WebOS_GLHook( "WebOS_GL_WindowPassBegin" );
+						s_pWinPassFused = ( void (*)() )WebOS_GLHook( "WebOS_GL_WindowPassBeginFused", 4 );
+					}
+					bWinFused = webos_window_pass.GetInt() >= 2 && s_pWinPassFused && pRenderContext->GetRenderTarget() == NULL
+						&& mat_postprocessing_combine.GetInt() && debug_postproc.GetInt() != 2 && !bSplitScreenHDR;
+					if ( bWinFused )
+						WebOS_QueueGLFn( pRenderContext, s_pWinPassFused );	// the alias ends after the quad
+					else
+					{
+						WebOS_FrameAlias( pRenderContext, false );
+						if ( webos_window_pass.GetBool() && s_pWinPass )
+							WebOS_QueueGLFn( pRenderContext, s_pWinPass );
+					}
+				}
+#endif
 
 				// Now add bloom (dest_rt0) to the framebuffer and perform software anti-aliasing and
 				// colour correction, all in one pass (improves performance, reduces quantization errors)
@@ -2403,7 +2590,13 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 					{
 						// Perform post-processing in one combined pass
 
+#ifdef PLATFORM_WEBOS
+						s_bWebOSForceEnginePost = bWinFused;
+#endif
 						IMaterial *post_mat = CEnginePostMaterialProxy::SetupEnginePostMaterial( fullViewportPostSrcCorners, fullViewportPostDestCorners, destTexSize, bPerformSoftwareAA, bPerformBloom, bPerformColCorrect, flAAStrength );
+#ifdef PLATFORM_WEBOS
+						s_bWebOSForceEnginePost = false;
+#endif
 
 						if (bSplitScreenHDR)
 						{
@@ -2425,6 +2618,10 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 							pRenderContext->SetScissorRect( -1, -1, -1, -1, false );
 						}
 						bFBUpdated = true;
+#ifdef PLATFORM_WEBOS
+						if ( bWinFused )
+							WebOS_FrameAlias( pRenderContext, false );
+#endif
 					}
 					else
 					{

@@ -16,6 +16,11 @@
 #include "tier2/tier2.h"
 #include "inputsystem/iinputsystem.h"
 #include "cheatcodes.h"
+#ifdef PLATFORM_WEBOS
+#include "demo.h"
+#include "screen.h"
+#include <time.h>
+#endif
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -705,6 +710,57 @@ static bool FilterKey( const InputEvent_t &event, KeyUpTarget_t target, FilterKe
 #endif // !SWDS
 
 
+#if defined( PLATFORM_WEBOS ) && !defined( SWDS )
+//-----------------------------------------------------------------------------
+// webOS: the gamepad's Select (Back) button held for a second starts / stops demo recording
+// (<game dir>/webos_<date>_<time>.dem), for performance runs from real play. The key event is
+// still passed on.
+//-----------------------------------------------------------------------------
+static double s_flWebOSComboStart = 0;		// Select held since (0: not armed)
+
+static void WebOS_DemoComboKey( ButtonCode_t code, bool bDown )
+{
+	if ( code == KEY_XBUTTON_BACK )
+		s_flWebOSComboStart = bDown ? Plat_FloatTime() : 0;
+}
+
+// called every host frame (host.cpp)
+void WebOS_DemoComboFrame()
+{
+	if ( s_flWebOSComboStart <= 0 || Plat_FloatTime() - s_flWebOSComboStart < 1.0 )
+		return;
+	s_flWebOSComboStart = 0;	// once per hold
+	if ( !s_pKeyInfo[KEY_XBUTTON_BACK].m_bKeyDown )
+		return;
+	static char s_szDemo[64];
+	char szMsg[128];
+	if ( demorecorder && demorecorder->IsRecording() )
+	{
+		// the frame trace of the recorded session (the last 4096 frames), named after the demo
+		WebOS_TraceDump( 4096 );
+		char szT[256];
+		Q_snprintf( szT, sizeof( szT ), "/tmp/ftrace_%s.out", s_szDemo[0] ? s_szDemo : "session" );	// empty: recording started another way
+		rename( "/tmp/ftrace2.out", szT );
+		printf( "WEBOS demo combo: session frame trace %s\n", szT );
+		Cbuf_AddText( "stop\n" );
+		Q_snprintf( szMsg, sizeof( szMsg ), "Demo saved: %s", s_szDemo );
+	}
+	else
+	{
+		time_t t = time( NULL );
+		struct tm tmNow;
+		localtime_r( &t, &tmNow );
+		strftime( s_szDemo, sizeof( s_szDemo ), "webos_%Y%m%d_%H%M%S", &tmNow );
+		char cmd[96];
+		Q_snprintf( cmd, sizeof( cmd ), "record %s\n", s_szDemo );
+		Cbuf_AddText( cmd );
+		Q_snprintf( szMsg, sizeof( szMsg ), "Demo recording: %s", s_szDemo );
+	}
+	printf( "WEBOS demo combo: %s\n", szMsg );
+	SCR_CenterPrint( szMsg );
+}
+#endif
+
 //-----------------------------------------------------------------------------
 // Called by the system between frames for both key up and key down events
 //-----------------------------------------------------------------------------
@@ -735,6 +791,9 @@ void Key_Event( const InputEvent_t &event )
 
 	s_pKeyInfo[code].m_bKeyDown = bDown;
 
+#if defined( PLATFORM_WEBOS ) && !defined( SWDS )
+	WebOS_DemoComboKey( code, bDown );
+#endif
 	// Deal with trapped keys
 	if ( FilterTrappedKey( code, bDown ) )
 		return;

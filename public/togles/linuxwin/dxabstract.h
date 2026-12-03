@@ -458,6 +458,10 @@ struct TOGL_CLASS IDirect3DDevice9 : public IUnknown
 	HRESULT TOGLMETHODCALLTYPE GetRenderTargetData(IDirect3DSurface9* pRenderTarget,IDirect3DSurface9* pDestSurface);	// ? is anyone using this ?
     HRESULT TOGLMETHODCALLTYPE GetFrontBufferData(UINT iSwapChain,IDirect3DSurface9* pDestSurface);
     HRESULT TOGLMETHODCALLTYPE StretchRect(IDirect3DSurface9* pSourceSurface,CONST RECT* pSourceRect,IDirect3DSurface9* pDestSurface,CONST RECT* pDestRect,D3DTEXTUREFILTERTYPE Filter);
+#ifdef PLATFORM_WEBOS
+	void WebOS_SetFrameAlias( CGLMTex *pTex, CGLMTex *pSrc );	// see StretchRect
+	void WebOS_WindowPassBegin( bool bFused );								// see WebOS_GL_WindowPassBegin
+#endif
 
 	// pixel shaders
     HRESULT TOGLMETHODCALLTYPE CreatePixelShader(CONST DWORD* pFunction,IDirect3DPixelShader9** ppShader, const char *pShaderName, char *debugLabel = NULL, const uint32 *pCentroidMask = NULL );
@@ -810,6 +814,10 @@ FORCEINLINE void TOGLMETHODCALLTYPE IDirect3DDevice9::SetSamplerStates(
 #endif
 }
 
+#ifdef PLATFORM_WEBOS
+// a texture that currently stands for the back buffer (frame alias, see IDirect3DDevice9::StretchRect)
+extern __attribute__(( visibility( "default" ) )) CGLMTex *g_pWebOSAliasTex, *g_pWebOSAliasSrc;
+#endif
 FORCEINLINE HRESULT TOGLMETHODCALLTYPE IDirect3DDevice9::SetTexture(DWORD Stage,IDirect3DBaseTexture9* pTexture)
 {
 #if GLMDEBUG || GL_BATCH_PERF_ANALYSIS
@@ -818,7 +826,14 @@ FORCEINLINE HRESULT TOGLMETHODCALLTYPE IDirect3DDevice9::SetTexture(DWORD Stage,
 	Assert( GetCurrentOwnerThreadId() == ThreadGetCurrentId() );
 	Assert( Stage < GLM_SAMPLER_COUNT );
 	m_textures[Stage] = pTexture;
+#ifdef PLATFORM_WEBOS
+	CGLMTex *pTexGLM = pTexture ? pTexture->m_tex : NULL;
+	if ( pTexGLM && pTexGLM == g_pWebOSAliasTex )
+		pTexGLM = g_pWebOSAliasSrc;
+	m_ctx->SetSamplerTex( Stage, pTexGLM );
+#else
 	m_ctx->SetSamplerTex( Stage, pTexture ? pTexture->m_tex : NULL );
+#endif
 	return S_OK;
 #endif
 }

@@ -8,6 +8,7 @@
 
 #include "cbase.h"
 #include "PortalRender.h"
+#include "renderparm.h"
 #include "clienteffectprecachesystem.h"
 #include "view.h"
 #include "c_pixel_visibility.h"
@@ -19,6 +20,9 @@
 #include "view_scene.h"
 #include "viewrender.h"
 #include "vprof.h"
+#include "portalrenderable_flatbasic.h"
+#include "clientleafsystem.h"
+#include "portal_shareddefs.h"
 
 CLIENTEFFECT_REGISTER_BEGIN( PrecachePortalDrawingMaterials )
 CLIENTEFFECT_MATERIAL( "shadertest/wireframe" )
@@ -32,6 +36,93 @@ static ConVar r_forcecheapwater( "r_forcecheapwater", "0", FCVAR_CLIENTDLL | FCV
 
 
 ConVar r_portal_use_stencils( "r_portal_use_stencils", "1", FCVAR_CLIENTDLL, "Render portal views using stencils (if available)" ); //draw portal views using stencil rendering
+#ifdef PLATFORM_WEBOS
+ConVar r_portal_use_pvs_optimization( "r_portal_use_pvs_optimization", "1", 0, "Enables an optimization that allows portals to be culled when outside of the PVS." ); // from Portal 2
+
+// The full-screen stencil / depth passes around a portal view (depth clear, post-stencil depth clear, stencil restore)
+// only change pixels inside its hole, so they are drawn as a quad over the hole's screen rectangle
+// (VECTOR_RENDERPARM_WEBOS_CLEARQUAD_*, materialsystem DrawClearBufferQuad). Geometry, not a GL scissor: scissored
+// depth/stencil passes misrender on libmali r46p0.
+// Mali tile workaround (main view only): before each hole, one full-screen quad with stencil test NEVER, which changes
+// no pixel. Without it Mali (r9p0 and r46p0) leaves stencil == 1 on tiles outside the rectangle, and the post-stencil
+// depth clear then wipes wall depth there (translucent glass shows through walls).
+static ConVar r_portal_confine_poststencil_clear( "r_portal_confine_poststencil_clear", "1", 0, "Draw the depth clear in the post-stencil fixes over the portal's screen rectangle instead of the full screen (same pixels change)" );
+static ConVar r_portal_scissor_stencil_passes( "r_portal_scissor_stencil_passes", "1", 0, "Confine the full-screen stencil/depth passes around a portal view to its screen rectangle, with the Mali tile workaround (0 = full screen)" );
+
+// Screen rectangle (render target pixels, y down) containing everything a flat portal's stencil hole can cover in
+// the view. False when there is no usable bound (portal crosses the eye plane, or the near-plane fix mesh is in use).
+static bool ComputePortalStencilScissor( CPortalRenderable *pPortal, const CViewSetup &view, int iViewRecursionLevel, int vx, int vy, int vw, int vh, int rect[4] )
+{
+	if ( !r_portal_scissor_stencil_passes.GetBool() )
+		return false;
+
+	CPortalRenderable_FlatBasic *pFlat = dynamic_cast< CPortalRenderable_FlatBasic * >( pPortal );
+	if ( !pFlat )
+		return false;
+
+	// The render fix mesh (main view only, camera close to the portal) is drawn on the near plane, outside these corners.
+	if ( iViewRecursionLevel == 0 )
+	{
+		const float flFixRange = PORTAL_HALF_HEIGHT + 8.0f;
+		if ( ( CurrentViewOrigin() - pFlat->m_ptOrigin ).LengthSqr() < flFixRange * flFixRange )
+			return false;
+	}
+
+	VMatrix matWorldToView, matViewToProj, matViewProj, matWorldToPixels;
+	render->GetMatricesForView( view, &matWorldToView, &matViewToProj, &matViewProj, &matWorldToPixels );
+
+	float flMinX = 1.0f, flMaxX = -1.0f, flMinY = 1.0f, flMaxY = -1.0f;
+	for ( int i = 0; i != 8; ++i )
+	{
+		// the hole is drawn 0.25 units in front of the portal plane, the depth restore on the plane itself
+		Vector pt = pFlat->m_ptOrigin + pFlat->m_vForward * ( ( i & 4 ) ? 0.25f : 0.0f )
+			+ pFlat->m_vRight * ( ( i & 1 ) ? PORTAL_HALF_WIDTH : -PORTAL_HALF_WIDTH )
+			+ pFlat->m_vUp * ( ( i & 2 ) ? PORTAL_HALF_HEIGHT : -PORTAL_HALF_HEIGHT );
+
+		float w = matViewProj.m[3][0] * pt.x + matViewProj.m[3][1] * pt.y + matViewProj.m[3][2] * pt.z + matViewProj.m[3][3];
+		if ( w < 1.0f )
+			return false;	// at or behind the eye plane: no finite bound
+		float x = ( matViewProj.m[0][0] * pt.x + matViewProj.m[0][1] * pt.y + matViewProj.m[0][2] * pt.z + matViewProj.m[0][3] ) / w;
+		float y = ( matViewProj.m[1][0] * pt.x + matViewProj.m[1][1] * pt.y + matViewProj.m[1][2] * pt.z + matViewProj.m[1][3] ) / w;
+		flMinX = MIN( flMinX, x );	flMaxX = MAX( flMaxX, x );
+		flMinY = MIN( flMinY, y );	flMaxY = MAX( flMaxY, y );
+	}
+
+	const int nPad = 3;
+	int nLeft = vx + (int)floorf( ( flMinX * 0.5f + 0.5f ) * vw ) - nPad;
+	int nRight = vx + (int)ceilf( ( flMaxX * 0.5f + 0.5f ) * vw ) + nPad;
+	int nTop = vy + (int)floorf( ( 0.5f - flMaxY * 0.5f ) * vh ) - nPad;
+	int nBottom = vy + (int)ceilf( ( 0.5f - flMinY * 0.5f ) * vh ) + nPad;
+	nLeft = MAX( nLeft, vx );	nTop = MAX( nTop, vy );
+	nRight = MIN( nRight, vx + vw );	nBottom = MIN( nBottom, vy + vh );
+	if ( nRight <= nLeft || nBottom <= nTop )
+		return false;
+
+	rect[0] = nLeft; rect[1] = nTop; rect[2] = nRight; rect[3] = nBottom;
+	return true;
+}
+
+// the clear-quad rectangle (NDC) for a pixel rectangle (y down) of the viewport vx, vy, vw, vh; bOn false = full screen
+static void WebOS_SetClearQuadRect( IMatRenderContext *pRenderContext, bool bOn, const int rect[4], int vx, int vy, int vw, int vh )
+{
+	if ( !bOn )
+	{
+		pRenderContext->SetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MIN, Vector( 0, 0, 0 ) );
+		return;
+	}
+	const float x0 = ( rect[0] - vx ) * 2.0f / vw - 1.0f, x1 = ( rect[2] - vx ) * 2.0f / vw - 1.0f;
+	const float y0 = 1.0f - ( rect[3] - vy ) * 2.0f / vh, y1 = 1.0f - ( rect[1] - vy ) * 2.0f / vh;
+	pRenderContext->SetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MAX, Vector( x1, y1, 0 ) );
+	pRenderContext->SetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MIN, Vector( x0, y0, 1 ) );
+}
+static bool WebOS_ConfinePostStencilClear() { return r_portal_confine_poststencil_clear.GetBool(); }
+#else
+// the clear-quad rectangle is only honoured by the webOS materialsystem
+static inline bool ComputePortalStencilScissor( CPortalRenderable *, const CViewSetup &, int, int, int, int, int, int [4] ) { return false; }
+static inline void WebOS_SetClearQuadRect( IMatRenderContext *, bool, const int [4], int, int, int, int ) {}
+static inline bool WebOS_ConfinePostStencilClear() { return false; }
+#endif
+
 ConVar r_portal_stencil_depth( "r_portal_stencil_depth", "2", FCVAR_CLIENTDLL | FCVAR_ARCHIVE, "When using stencil views, this changes how many views within views we see" );
 
 //-----------------------------------------------------------------------------
@@ -348,6 +439,7 @@ void Recursive_UpdatePortalPixelVisibility( PortalViewIDNode_t *pNode, IMatRende
 
 void CPortalRender::UpdatePortalPixelVisibility( void )
 {
+	WEBOS_PHASE( "view PortalPixelVisibility" );
 #ifndef TEMP_DISABLE_PORTAL_VIS_QUERY
 	return;
 #endif
@@ -450,8 +542,70 @@ void CPortalRender::EnteredPortal( CPortalRenderable *pEnteredPortal )
 
 
    
+static bool IsPortalRenderableVisible( CPortalRenderable *pPortalRenderable )
+{
+	C_BaseEntity *pPairedEntity = pPortalRenderable->PortalRenderable_GetPairedEntity();
+	bool bIsVisible = (pPairedEntity == NULL) || (pPairedEntity->IsVisible() && pPairedEntity->ShouldDraw()); //either unknown visibility or definitely visible.
+
+#ifdef PLATFORM_WEBOS
+	// Skip a portal whose entity is outside the PVS (Portal 2). Callers test all portals before drawing any portal
+	// view, so the engine's PVS is still this view's.
+	if ( pPairedEntity != NULL && r_portal_use_pvs_optimization.GetBool() )
+	{
+		IClientRenderable *pCR = pPairedEntity->GetClientRenderable();
+		bool bIsRenderable = g_pClientLeafSystem->IsRenderableInPVS( pCR );
+		bIsVisible &= bIsRenderable;
+	}
+#endif
+	return bIsVisible;
+}
+
+static ConVar r_portal_earlyz( "r_portal_earlyz", "0", 0, "Before the main view's world, write depth inside the holes of portals whose views will be drawn this frame (Portal 2), so the wall behind them is not shaded" );
+
+//-----------------------------------------------------------------------------
+// Portal 2's early-Z (off by default): the wall inside a portal's hole is shaded and then covered by the portal's view.
+// Writing depth there first rejects it. Only exact when the view is certain to be drawn over every pixel written, so
+// this takes the same decisions DrawPortalsUsingStencils will take for the main view: no reflection/refraction/water
+// clip views, queued mode (where the pixel-visibility skip is never used), a portal that passes the same visibility,
+// link and view checks, and (DrawEarlyZMask) a fully open hole seen from clearly in front.
+//-----------------------------------------------------------------------------
+void CPortalRender::DrawEarlyZPortals( CViewRender *pViewRender, int iViewDrawFlags )
+{
+	if ( !r_portal_earlyz.GetBool() || (m_iViewRecursionLevel != 0) || !ShouldUseStencilsToRenderPortals() )
+		return;
+
+	const int iUnsafeFlags = DF_RENDER_REFLECTION | DF_RENDER_REFRACTION | DF_CLIP_Z;
+	if ( (iViewDrawFlags & iUnsafeFlags) || (pViewRender->GetDrawFlags() & iUnsafeFlags) )
+		return;
+
+	if ( materials->GetThreadMode() != MATERIAL_QUEUED_THREADED )
+		return;
+
+	if ( MIN( r_portal_stencil_depth.GetInt(), MIN( MAX_PORTAL_RECURSIVE_VIEWS, (1 << materials->StencilBufferBits()) ) - 1 ) <= 0 )
+		return; // no portal views at all
+
+	const CViewSetup *pViewSetup = pViewRender->GetViewSetup();
+	CUtlVector<VPlane> frustum;
+	frustum.AddMultipleToTail( FRUSTUM_NUMPLANES, pViewRender->GetFrustum() );
+
+	for ( int i = 0; i != m_ActivePortals.Count(); ++i )
+	{
+		CPortalRenderable *pPortal = m_ActivePortals[i];
+		if ( !pPortal->m_bIsPlaybackPortal && !IsPortalRenderableVisible( pPortal ) )
+			continue;
+		if ( (pPortal->GetLinkedPortal() == NULL) || !pPortal->ShouldUpdatePortalView_BasedOnView( *pViewSetup, frustum ) )
+			continue;
+		pPortal->DrawEarlyZMask( pViewSetup->origin );
+	}
+}
+
 bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
-{	  
+{
+#ifdef PLATFORM_WEBOS
+	CMatRenderContextPtr pWebOSPixRC( materials );
+	CWebOSPIXEvent webosPix( pWebOSPixRC, "PortalStencils" );	// GPU job timeline marker
+#endif
+	WEBOS_PHASE( "view DrawPortalsUsingStencils" );
 	VPROF( "CPortalRender::DrawPortalsUsingStencils" );
 
 	if( !ShouldUseStencilsToRenderPortals() )
@@ -472,12 +626,10 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 	for ( int i = 0; i < iNumRenderablePortals; ++i )
 	{
 		CPortalRenderable *pPortalRenderable = m_ActivePortals[i];
-		C_BaseEntity *pPairedEntity = pPortalRenderable->PortalRenderable_GetPairedEntity();
-		bool bIsVisible = (pPairedEntity == NULL) || (pPairedEntity->IsVisible() && pPairedEntity->ShouldDraw()); //either unknown visibility or definitely visible.
 
 		if ( !pPortalRenderable->m_bIsPlaybackPortal )
 		{
-			if ( !bIsVisible )
+			if ( !IsPortalRenderableVisible( pPortalRenderable ) )
 			{
 				//can't see through the portal, free up it's view id node for use elsewhere
 				if( m_PortalViewIDNodeChain[m_iViewRecursionLevel]->ChildNodes[pPortalRenderable->m_iPortalViewIDNodeIndex] != NULL )
@@ -596,6 +748,16 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 			pCurrentPortal->DrawPreStencilMask();
 		}
 
+#ifdef PLATFORM_WEBOS
+		if ( r_portal_scissor_stencil_passes.GetBool() && m_iViewRecursionLevel == 0 )
+		{
+			// the Mali tile workaround (see r_portal_scissor_stencil_passes): one full-screen quad that changes no pixel
+			pRenderContext->SetVectorRenderingParameter( VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MIN, Vector( 0, 0, 0 ) );
+			pRenderContext->SetStencilCompareFunction( STENCILCOMPARISONFUNCTION_NEVER );
+			pRenderContext->ClearBuffersObeyStencil( true, false );
+			pRenderContext->SetStencilCompareFunction( STENCILCOMPARISONFUNCTION_EQUAL );
+		}
+#endif
 		//step 1, write out the stencil values (and colors if you want, but really not necessary)
 		{
 			//pRenderContext->SetStencilCompareFunction( STENCILCOMPARISONFUNCTION_EQUAL );
@@ -616,6 +778,10 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 #endif
 		}
 
+		// The full-screen quad passes below only change pixels inside the hole: confine them to its screen rectangle (webOS).
+		int nStencilScissor[4];
+		const bool bStencilScissor = ComputePortalStencilScissor( pCurrentPortal, *pViewSetup, m_iViewRecursionLevel, iX, iY, iWidth, iHeight, nStencilScissor );
+
 		//see if we can skip the heavy lifting due to low visibility
 		if ( bIsQueuedMode || //don't use pixel visibly as a skip check in queued mode, the data is simply too old.
 			pCurrentPortal->ShouldUpdatePortalView_BasedOnPixelVisibility( pCurrentPortalViewNode->fScreenFilledByPortalSurfaceLastFrame_Normalized ) )
@@ -624,7 +790,11 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 			{
 				pRenderContext->SetStencilPassOperation( STENCILOPERATION_KEEP );
 				pRenderContext->SetStencilReferenceValue( iStencilReferenceValue );
+				if ( bStencilScissor )
+					WebOS_SetClearQuadRect( pRenderContext, true, nStencilScissor, iX, iY, iWidth, iHeight );
 				pRenderContext->ClearBuffersObeyStencil( false, true );
+				if ( bStencilScissor )
+					WebOS_SetClearQuadRect( pRenderContext, false, nStencilScissor, iX, iY, iWidth, iHeight );
 			}
 
 
@@ -643,7 +813,16 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 
 				m_PortalViewIDNodeChain[m_iViewRecursionLevel + 1] = m_PortalViewIDNodeChain[m_iViewRecursionLevel]->ChildNodes[pCurrentPortal->m_iPortalViewIDNodeIndex];
 				
+#ifdef PLATFORM_WEBOS
+				g_nWebOSPortalViews++;	// frame trace: portal views per frame (engine/host.cpp)
+				{
+					static const char *s_pNames[] = { "portal view 1", "portal view 2", "portal view 3", "portal view 4" };
+					CWebOSPIXEvent pixPortal( pRenderContext, s_pNames[MIN( m_iViewRecursionLevel, 3 )] );	// GPU job timeline marker
+					pCurrentPortal->RenderPortalViewToBackBuffer( pViewRender, *pViewSetup );
+				}
+#else
 				pCurrentPortal->RenderPortalViewToBackBuffer( pViewRender, *pViewSetup );
+#endif
 				
 				m_PortalViewIDNodeChain[m_iViewRecursionLevel + 1] = NULL;
 
@@ -670,7 +849,14 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 
 			//step 4, patch up the fact that we just made a hole in the wall because it's not *really* a hole at all
 			{
+				// DrawPostStencilFixes starts with a depth clear obeying the stencil: only pixels of the hole change, so it
+				// is confined like step 2 (its fog quad and WriteZ meshes are portal-sized already).
+				const bool bConfineFix = bStencilScissor && WebOS_ConfinePostStencilClear();
+				if ( bConfineFix )
+					WebOS_SetClearQuadRect( pRenderContext, true, nStencilScissor, iX, iY, iWidth, iHeight );
 				pCurrentPortal->DrawPostStencilFixes();
+				if ( bConfineFix )
+					WebOS_SetClearQuadRect( pRenderContext, false, nStencilScissor, iX, iY, iWidth, iHeight );
 			}
 		}
 
@@ -682,7 +868,11 @@ bool CPortalRender::DrawPortalsUsingStencils( CViewRender *pViewRender )
 			pRenderContext->SetStencilFailOperation( STENCILOPERATION_KEEP );
 			pRenderContext->SetStencilZFailOperation( STENCILOPERATION_KEEP );
 
+			if ( bStencilScissor )
+				WebOS_SetClearQuadRect( pRenderContext, true, nStencilScissor, iX, iY, iWidth, iHeight );
 			pRenderContext->PerformFullScreenStencilOperation();
+			if ( bStencilScissor )
+				WebOS_SetClearQuadRect( pRenderContext, false, nStencilScissor, iX, iY, iWidth, iHeight );
 		}
 	}
 
@@ -961,6 +1151,11 @@ void CPortalRender::OverlayPortalRenderTargets( float w, float h )
 	OverlayCameraRenderTarget( "engine/debug_water_refract_2", (w+10) * 2, (h+10) * 2, w,h );
 }
 
+#ifdef PLATFORM_WEBOS
+static ConVar webos_depthdoubler_always( "webos_depthdoubler_always", "0", 0, "Copy the frame for nested portal views every frame (stock behaviour) instead of only while such a view is on screen." );
+extern int g_nWebOSDepthDoublerUsedFrame;	// portalrenderable_flatbasic.cpp
+#endif
+
 void CPortalRender::UpdateDepthDoublerTexture( const CViewSetup &viewSetup )
 {
 	bool bShouldUpdate = false;
@@ -975,6 +1170,13 @@ void CPortalRender::UpdateDepthDoublerTexture( const CViewSetup &viewSetup )
 			break;
 		}
 	}
+#ifdef PLATFORM_WEBOS
+	// The copy splits the frame into another render pass on a tile-based GPU (0.8 ms at 720p), and the texture is
+	// only sampled where a portal is seen through a portal at the recursion limit. It is updated only while that
+	// is happening; the first frame of such a view samples an older copy.
+	if ( !webos_depthdoubler_always.GetBool() && gpGlobals->framecount - g_nWebOSDepthDoublerUsedFrame > 3 )
+		bShouldUpdate = false;
+#endif
 	
 	if( bShouldUpdate )
 	{

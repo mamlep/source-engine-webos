@@ -403,8 +403,20 @@ FORCEINLINE void GLContextGetDefault( GLCullFaceEnable_t *dst )
 
 
 //                                                                      --- GLCullFrontFace ---
+#ifdef PLATFORM_WEBOS
+// Non-zero (= window height) while the final pass of the frame is drawn straight into the window surface, which
+// is the other way up than the engine's render targets: winding, viewport and scissor are mirrored on the way out.
+extern __attribute__(( visibility( "default" ) )) int g_nWebOSWinFlipH;
+#endif
 FORCEINLINE void GLContextSet( GLCullFrontFace_t *src )
 {
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSWinFlipH )
+	{
+		gGL->glFrontFace( src->value == GL_CW ? GL_CCW : GL_CW );
+		return;
+	}
+#endif
 	gGL->glFrontFace( src->value );	// legal values are GL_CW or GL_CCW
 }
 
@@ -482,6 +494,13 @@ FORCEINLINE void GLContextGetDefault( GLScissorEnable_t *dst )
 //                                                                      --- GLScissorBox ---
 FORCEINLINE void GLContextSet( GLScissorBox_t *src )
 {
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSWinFlipH )
+	{
+		gGL->glScissor ( src->x, g_nWebOSWinFlipH - src->y - src->height, src->width, src->height );
+		return;
+	}
+#endif
 	gGL->glScissor ( src->x, src->y, src->width, src->height );
 }
 
@@ -505,6 +524,13 @@ FORCEINLINE void GLContextSet( GLViewportBox_t *src )
 {
 	Assert( src->width == (int)( src->widthheight & 0xFFFF ) );
 	Assert( src->height == (int)( src->widthheight >> 16 ) );
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSWinFlipH )
+	{
+		gGL->glViewport (src->x, g_nWebOSWinFlipH - src->y - src->height, src->width, src->height );
+		return;
+	}
+#endif
 	gGL->glViewport (src->x, src->y, src->width, src->height );
 }
 
@@ -594,8 +620,20 @@ FORCEINLINE void GLContextGetDefaultIndexed( GLClipPlaneEquation_t *dst, int ind
 
 
 //                                                                      --- GLColorMaskSingle ---
+#ifdef PLATFORM_WEBOS
+// Window pass, fused variant: the window's alpha was cleared to 1 at the start of the pass and must stay 1
+// (the compositor blends the surface by it), so nothing writes alpha until Present.
+extern __attribute__(( visibility( "default" ) )) int g_nWebOSWinNoAlpha;
+#endif
 FORCEINLINE void GLContextSet( GLColorMaskSingle_t *src )
 {
+#ifdef PLATFORM_WEBOS
+	if ( g_nWebOSWinNoAlpha )
+	{
+		gGL->glColorMask( src->r, src->g, src->b, 0 );
+		return;
+	}
+#endif
 	gGL->glColorMask( src->r, src->g, src->b, src->a );
 }
 
@@ -1386,6 +1424,10 @@ class GLMContext
 		bool	SetDisplayParams( GLMDisplayParams *params );		// either the first time setup, or a change to new setup
 		
 		void	Present( CGLMTex *tex );		// somewhat hardwired for the time being
+#ifdef PLATFORM_WEBOS
+		void	WebOS_WindowPassBegin( bool bFused );	// rest of the frame (bloom add, HUD) goes straight into the window
+		void	WebOS_SetWinFlip( bool bFlip );
+#endif
 
 		// Called when IDirect3DDevice9::Reset() is called.
 		void	Reset();							
@@ -1817,6 +1859,23 @@ class GLMContext
 	CTSQueue<CGLMTex*> m_DeleteTextureQueue;
 };
 
+#ifdef PLATFORM_WEBOS
+extern int g_nWebOSStatDraws;
+extern bool g_bWebOSStatTimes;	// per-draw timers, on while /tmp/glm_times exists
+extern double g_flWebOSStatIndices, g_flWebOSStatDrawTime, g_flWebOSStatFlushTime;
+#define GLM_DRAW_RANGE_ELEMENTS_BV( mode, start, end, count, type, indices, baseVertex ) \
+	do { \
+		double _flDrawStart = g_bWebOSStatTimes ? Plat_FloatTime() : 0.0; \
+		gGL->glDrawRangeElementsBaseVertex( mode, start, end, count, type, indices, baseVertex ); \
+		if ( g_bWebOSStatTimes ) g_flWebOSStatDrawTime += Plat_FloatTime() - _flDrawStart; \
+		g_nWebOSStatDraws++; \
+		g_flWebOSStatIndices += ( count ); \
+	} while ( 0 )
+#else
+#define GLM_DRAW_RANGE_ELEMENTS_BV( mode, start, end, count, type, indices, baseVertex ) \
+	gGL->glDrawRangeElementsBaseVertex( mode, start, end, count, type, indices, baseVertex )
+#endif
+
 #if 1 //ifndef OSX
 
 FORCEINLINE void GLMContext::DrawRangeElements(	GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices, uint baseVertex, CGLMBuffer *pIndexBuf )
@@ -1901,7 +1960,7 @@ FORCEINLINE void GLMContext::DrawRangeElements(	GLenum mode, GLuint start, GLuin
 		// do the drawing
 		if (hasVP && hasFP)
 		{
-			gGL->glDrawRangeElementsBaseVertex( mode, start, end, count, type, indicesActual, baseVertex );
+			GLM_DRAW_RANGE_ELEMENTS_BV( mode, start, end, count, type, indicesActual, baseVertex );
 
 			if ( m_slowCheckEnable )
 			{
@@ -1916,7 +1975,7 @@ FORCEINLINE void GLMContext::DrawRangeElements(	GLenum mode, GLuint start, GLuin
 
 	if ( m_pBoundPair )
 	{
-		gGL->glDrawRangeElementsBaseVertex( mode, start, end, count, type, indicesActual, baseVertex );
+		GLM_DRAW_RANGE_ELEMENTS_BV( mode, start, end, count, type, indicesActual, baseVertex );
 
 #if GLMDEBUG
 		if ( m_slowCheckEnable )

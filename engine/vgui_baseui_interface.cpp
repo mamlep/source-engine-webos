@@ -1685,6 +1685,7 @@ void CEngineVGui::BackwardCompatibility_Paint()
 //-----------------------------------------------------------------------------
 void CEngineVGui::Paint( PaintMode_t mode )
 {
+	WEBOS_PHASE( "VGui_Paint" );
 	VPROF_BUDGET( "CEngineVGui::Paint", VPROF_BUDGETGROUP_OTHER_VGUI );
 
 	if ( !staticPanel )

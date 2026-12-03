@@ -206,6 +206,10 @@ def define_platform(conf):
 	if conf.options.TOGLES:
 		conf.env.append_unique('DEFINES', ['TOGLES'])
 
+	conf.env.WEBOS = conf.options.WEBOS
+	if conf.options.WEBOS:
+		conf.env.append_unique('DEFINES', ['PLATFORM_WEBOS=1'])
+
 	if conf.options.TESTS:
 		conf.define('UNITTESTS', 1)
 
@@ -319,6 +323,9 @@ def options(opt):
 	grp.add_option('--enable-opus', action = 'store_true', dest = 'OPUS', default = False,
 		help = 'build engine with Opus voice codec [default: %default]')
 
+	grp.add_option('--webos', action = 'store_true', dest = 'WEBOS', default = False,
+		help = 'build for LG webOS TVs (use with --togles; webos/pack.py does the whole build) [default: %default]')
+
 	grp.add_option('--sanitize', action = 'store', dest = 'SANITIZE', default = '',
 		help = 'build with sanitizers [default: %default]')
 
@@ -391,11 +398,12 @@ def check_deps(conf):
 				conf.check_cfg(package='libedit', uselib_store='EDIT', args=['--cflags', '--libs'])
 			else:
 				conf.check_pkg('freetype2', 'FT2', FT2_CHECK)
-				conf.check_pkg('fontconfig', 'FC', FC_CHECK)
+				if not conf.options.WEBOS: # TV fontconfig only knows LG's fonts; use platform/resource/linux_fonts
+					conf.check_pkg('fontconfig', 'FC', FC_CHECK)
 				if conf.env.DEST_OS == "darwin":
 					conf.env.FRAMEWORK_OPENAL = "OpenAL"
 				else:
-					conf.check_cfg(package='openal', uselib_store='OPENAL', args=['--cflags', '--libs'])
+					conf.check_cfg(package='openal', uselib_store='OPENAL', args=['--cflags', '--libs'], mandatory=not conf.options.WEBOS) # webOS: no OpenAL in the NDK
 				conf.check_cfg(package='libjpeg', uselib_store='JPEG', args=['--cflags', '--libs'])
 				conf.check_cfg(package='libpng', uselib_store='PNG', args=['--cflags', '--libs'])
 				conf.check_cfg(package='libcurl', uselib_store='CURL', args=['--cflags', '--libs'])
@@ -495,6 +503,10 @@ def configure(conf):
 
 	cflags, linkflags = conf.get_optimization_flags()
 
+	if conf.options.WEBOS:
+		# clang's fast-math assumes no NaN/Inf and breaks engine math that GCC's tolerates
+		cflags = [f for f in cflags if f not in ('-ffast-math', '-funsafe-math-optimizations')]
+
 
 	flags = []
 
@@ -527,7 +539,16 @@ def configure(conf):
 		flags += ['-fsigned-char']
 
 	if conf.env.DEST_CPU == 'arm':
-		flags += ['-march=armv7-a', '-mfpu=neon-vfpv4']
+		if conf.env.WEBOS:
+			# 32-bit userland. -mcpu only picks the scheduling model here: -mfpu=neon-fp-armv8 caps the instruction set at
+			# ARMv8.0 AArch32 (no dotprod/fp16), so the output runs on any ARMv8 core (A53/A55/A7x), not on ARMv7-only SoCs
+			flags += ['-mcpu=cortex-a55', '-mfpu=neon-fp-armv8', '-mthumb']
+			# without errno bookkeeping sqrt() becomes a single VFP instruction instead of a libm call
+			flags += ['-fno-math-errno', '-fomit-frame-pointer']
+			# extra flags (LTO, profile-guided builds; set by webos/pack.py): WEBOS_EXTRA_FLAGS='-flto=thin ...'
+			flags += os.environ.get('WEBOS_EXTRA_FLAGS', '').split()
+		else:
+			flags += ['-march=armv7-a', '-mfpu=neon-vfpv4']
 
 	if conf.env.DEST_OS == 'freebsd':
 		linkflags += ['-lexecinfo']
@@ -576,6 +597,10 @@ def configure(conf):
 	cxxflags = list(cflags)
 	if conf.env.DEST_OS != 'win32':
 		cxxflags += ['-std=c++11','-fpermissive']
+		if conf.env.WEBOS and conf.env.COMPILER_CXX == 'g++':
+			# entity operator new zeroes the memory and constructors rely on it; GCC's lifetime-based dead store
+			# elimination may remove that memset once it sees both (link-time optimisation: uninitialised members)
+			cxxflags += ['-fno-lifetime-dse']
 
 	if conf.env.COMPILER_CC == 'gcc':
 		conf.define('COMPILER_GCC', 1)

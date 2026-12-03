@@ -119,6 +119,20 @@ void UpdateFullScreenDepthTexture( void )
 	if( !g_pMaterialSystemHardwareConfig->SupportsPixelShaders_2_b() )
 		return;
 
+#ifdef PLATFORM_WEBOS
+	// This copies the framebuffer (depth lives in its alpha) in every view of every frame, only so
+	// particles can fade out softly where they touch geometry. On a tile-based GPU a mid-frame
+	// copy makes the whole frame be written out and reloaded. Without the copy the shaders skip
+	// the depth feathering, as they already do for non-main views.
+	static ConVar webos_depth_texture( "webos_depth_texture", "0", FCVAR_ARCHIVE, "webOS: copy scene depth every view for soft particles (slow on this GPU)" );
+	if ( !webos_depth_texture.GetBool() )
+	{
+		CMatRenderContextPtr pRenderContextNoDepth( materials );
+		pRenderContextNoDepth->SetFullScreenDepthTextureValidityFlag( false );
+		return;
+	}
+#endif
+
 	ITexture *pDepthTex = GetFullFrameDepthTexture();
 	CMatRenderContextPtr pRenderContext( materials );
 

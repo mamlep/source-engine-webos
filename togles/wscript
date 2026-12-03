@@ -37,6 +37,9 @@ def build(bld):
 	if bld.env.DEST_OS == "darwin":
 		source += ['linuxwin/glmgrcocoa.mm']
 
+	if bld.env.WEBOS:
+		source += ['linuxwin/glthread.cpp']
+
 	includes = [
 		'.',
 		'../public',
@@ -47,6 +50,10 @@ def build(bld):
 	defines = []
 
 	libs = ['tier0','tier1','tier2','vstdlib','mathlib']
+
+	if bld.env.WEBOS:
+		# program binary cache (cglmprogram.cpp); before tier1, which it needs: GNU ld resolves static libs in order
+		libs.insert( libs.index('tier1'), 'vpklib' )
 
 	if bld.env.DEST_OS == "darwin":
 		libs += ["OPENGL", "CARBON"]

@@ -77,6 +77,12 @@
 // Projective textures
 #include "C_Env_Projected_Texture.h"
 
+#ifdef PLATFORM_WEBOS
+#include "mathlib/lightdesc.h"
+#include "tier1/utlmap.h"
+#include "studio.h"
+#endif
+
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
@@ -1022,6 +1028,18 @@ void CViewRender::DrawRenderablesInList( CUtlVector< IClientRenderable * > &list
 	m_pCurrentlyDrawingEntity = NULL;
 }
 
+#if defined( PLATFORM_WEBOS ) && defined( PORTAL )
+// phase timers per portal recursion level: "L0 ..." = main view, "L1 ..." = view through a portal, "L2 ..." = nested deeper
+static inline const char *WebOS_PhaseLevelName( const char *const pNames[3] )
+{
+	const int nLevel = g_pPortalRender->GetViewRecursionLevel();
+	return pNames[ nLevel > 2 ? 2 : ( nLevel < 0 ? 0 : nLevel ) ];
+}
+#define WEBOS_PHASE_LVL( base ) static const char *const s_pPhaseLvl_[3] = { "L0 " base, "L1 " base, "L2 " base }; CWebOSPhase webosPhaseLvl_( WebOS_PhaseLevelName( s_pPhaseLvl_ ) )
+#else
+#define WEBOS_PHASE_LVL( base ) WEBOS_PHASE( base )
+#endif
+
 
 //-----------------------------------------------------------------------------
 // Purpose: Actually draw the view model
@@ -1029,6 +1047,7 @@ void CViewRender::DrawRenderablesInList( CUtlVector< IClientRenderable * > &list
 //-----------------------------------------------------------------------------
 void CViewRender::DrawViewModels( const CViewSetup &view, bool drawViewmodel )
 {
+	WEBOS_PHASE( "view DrawViewModels" );
 	VPROF( "CViewRender::DrawViewModel" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
@@ -1154,6 +1173,7 @@ bool CViewRender::ShouldDrawBrushModels( void )
 //-----------------------------------------------------------------------------
 void CViewRender::PerformScreenSpaceEffects( int x, int y, int w, int h )
 {
+	WEBOS_PHASE( "view ScreenSpaceEffects" );
 	VPROF("CViewRender::PerformScreenSpaceEffects()");
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
@@ -1312,11 +1332,28 @@ bool CViewRender::UpdateShadowDepthTexture( ITexture *pRenderTarget, ITexture *p
 void CViewRender::ViewDrawScene( bool bDrew3dSkybox, SkyboxVisibility_t nSkyboxVisible, const CViewSetup &view, 
 								int nClearFlags, view_id_t viewID, bool bDrawViewModel, int baseDrawFlags, ViewCustomVisibility_t *pCustomVisibility )
 {
+	WEBOS_PHASE( "view ViewDrawScene" );
 	VPROF( "CViewRender::ViewDrawScene" );
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
 	// this allows the refract texture to be updated once per *scene* on 360
 	// (e.g. once for a monitor scene and once for the main scene)
+#if defined( PLATFORM_WEBOS ) && defined( PORTAL )
+	// Views through a portal drawn as scenes (texture mode) would each copy the framebuffer for their refracting
+	// materials (portal rims, glass), ~2 ms per copy on a tile-based GPU: they reuse the main view's copy.
+	struct CRefractFrameRestore
+	{
+		int m_nSaved;
+		bool m_bRestore;
+		~CRefractFrameRestore() { if ( m_bRestore ) g_viewscene_refractUpdateFrame = m_nSaved; }
+	} refractRestore = { g_viewscene_refractUpdateFrame, false };
+	if ( g_pPortalRender->GetViewRecursionLevel() > 0 )
+	{
+		refractRestore.m_bRestore = true;
+		g_viewscene_refractUpdateFrame = gpGlobals->framecount;
+	}
+	else
+#endif
 	g_viewscene_refractUpdateFrame = gpGlobals->framecount - 1;
 
 	g_pClientShadowMgr->PreRender();
@@ -1909,6 +1946,7 @@ const char *COM_GetModDirectory();
 // This renders the entire 3D view.
 void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatToDraw )
 {
+	WEBOS_PHASE( "view RenderView" );
 	m_UnderWaterOverlayMaterial.Shutdown();					// underwater view will set
 
 	m_CurrentView = view;
@@ -2690,6 +2728,7 @@ bool DoesViewPlaneIntersectWater( float waterZ, int leafWaterDataID )
 
 void CViewRender::ViewDrawScene_PortalStencil( const CViewSetup &viewIn, ViewCustomVisibility_t *pCustomVisibility )
 {
+	WEBOS_PHASE_LVL( "view ViewDrawScene_Portal" );
 	VPROF( "CViewRender::ViewDrawScene_PortalStencil" );
 
 	CViewSetup view( viewIn );
@@ -3260,6 +3299,7 @@ void CRendering3dView::ReleaseLists()
 //-----------------------------------------------------------------------------
 void CRendering3dView::SetupRenderablesList( int viewID )
 {
+	WEBOS_PHASE_LVL( "view SetupRenderablesList" );
 	VPROF( "CViewRender::SetupRenderablesList" );
 
 	// Clear the list.
@@ -3328,6 +3368,7 @@ void CRendering3dView::UpdateRenderablesOpacity()
 void CRendering3dView::BuildWorldRenderLists( bool bDrawEntities, int iForceViewLeaf /* = -1 */, 
 	bool bUseCacheIfEnabled /* = true */, bool bShadowDepth /* = false */, float *pReflectionWaterHeight /*= NULL*/ )
 {
+	WEBOS_PHASE_LVL( "view BuildWorldRenderLists" );
 	VPROF_BUDGET( "BuildWorldRenderLists", VPROF_BUDGETGROUP_WORLD_RENDERING );
 
     // @MULTICORE (toml 8/18/2006): to address....
@@ -3424,6 +3465,7 @@ static inline void UpdateBrushModelLightmap( IClientRenderable *pEnt )
 
 void CRendering3dView::BuildRenderableRenderLists( int viewID )
 {
+	WEBOS_PHASE_LVL( "view BuildRenderableRenderLists" );
 	MDLCACHE_CRITICAL_SECTION();
 
 	if ( viewID != VIEW_SHADOW_DEPTH_TEXTURE )
@@ -3488,6 +3530,11 @@ void CRendering3dView::BuildRenderableRenderLists( int viewID )
 //-----------------------------------------------------------------------------
 void CRendering3dView::DrawWorld( float waterZAdjust )
 {
+#ifdef PLATFORM_WEBOS
+	CMatRenderContextPtr pWebOSPixRC( materials );
+	CWebOSPIXEvent webosPix( pWebOSPixRC, "World" );	// GPU job timeline marker
+#endif
+	WEBOS_PHASE_LVL( "view DrawWorld" );
 	VPROF_INCREMENT_COUNTER( "RenderWorld", 1 );
 	VPROF_BUDGET( "DrawWorld", VPROF_BUDGETGROUP_WORLD_RENDERING );
 	if( !r_drawopaqueworld.GetBool() )
@@ -3886,8 +3933,238 @@ static void DrawOpaqueRenderables_Range( CClientRenderablesList::CEntry *pEntiti
 	}
 }
 
+
+#ifdef PLATFORM_WEBOS
+//-----------------------------------------------------------------------------
+// webOS: shader pair warm-up inside the real view. At the end of the opaque pass of a level's first main view, every
+// loaded material is drawn as a zero-area triangle once per state its shaders pick variants from: 0-4 lights x ambient
+// on/off x skinned or not x compressed vertices or not, each with the view's fog and without, and with depth-to-alpha
+// on and off (the other views' states). Nothing is rasterised; the draws only make the GL layer create the pairs.
+// Ten frames later the warm-up ends (g_nWebOSWarmDone) and the GL layer logs any pair still made as "WARM miss".
+//-----------------------------------------------------------------------------
+static ConVar webos_warm( "webos_warm", "1", 0, "webOS: in the first frames of a level, make every shader pair the views can need (drawn inside each view, invisible)" );
+
+static IMesh *WebOS_WarmMeshFor( IMatRenderContext *pRC, CUtlMap< VertexFormat_t, IMesh * > &meshes, VertexFormat_t fmt, IMaterial *pMat )
+{
+	unsigned short i = meshes.Find( fmt );
+	if ( i != meshes.InvalidIndex() )
+		return meshes[i];
+	IMesh *pMesh = pRC->CreateStaticMesh( fmt, TEXTURE_GROUP_STATIC_VERTEX_BUFFER_OTHER, pMat );
+	if ( pMesh )
+	{
+		CMeshBuilder mb;
+		mb.Begin( pMesh, MATERIAL_TRIANGLES, 1 );
+		for ( int v = 0; v < 3; v++ )
+		{
+			mb.Position3f( 0.0f, 0.0f, 0.0f );	// zero area: covers no pixel
+			mb.AdvanceVertex();
+		}
+		mb.End();
+	}
+	meshes.Insert( fmt, pMesh );
+	return pMesh;
+}
+
+// per material, the object states the loaded models draw it in: 1 static, 2 skinned, 4 static prop (baked vertex
+// lighting, a colour mesh). Model-shader materials no loaded model uses get all three.
+enum { WARM_STATIC = 1, WARM_SKINNED = 2, WARM_PROP = 4 };
+static void WebOS_WarmModelStates( CUtlMap< IMaterial *, int > &states )
+{
+	states.RemoveAll();
+	IMaterial *pMats[256];
+	for ( int i = 1; i < ( 1 << 12 ); i++ )
+	{
+		const model_t *pModel = modelinfo->GetModel( i );
+		if ( !pModel || modelinfo->GetModelType( pModel ) != mod_studio )
+			continue;
+		studiohdr_t *pHdr = modelinfo->GetStudiomodel( pModel );
+		if ( !pHdr )
+			continue;
+		const int nMask = ( pHdr->numbones > 1 ? WARM_SKINNED : WARM_STATIC ) | ( ( pHdr->flags & STUDIOHDR_FLAGS_STATIC_PROP ) ? ( WARM_STATIC | WARM_PROP ) : 0 );
+		const int nCount = MIN( pHdr->numtextures, (int)ARRAYSIZE( pMats ) );
+		modelinfo->GetModelMaterials( pModel, nCount, pMats );
+		for ( int m = 0; m < nCount; m++ )
+		{
+			if ( !pMats[m] )
+				continue;
+			unsigned short k = states.Find( pMats[m] );
+			if ( k == states.InvalidIndex() )
+				states.Insert( pMats[m], nMask );
+			else
+				states[k] |= nMask;
+		}
+	}
+}
+
+#ifdef PORTAL
+static inline int WebOS_PortalDepth() { return g_pPortalRender ? g_pPortalRender->GetViewRecursionLevel() : 0; }
+#else
+static inline int WebOS_PortalDepth() { return 0; }
+#endif
+
+static void WebOS_WarmInView()
+{
+	static CUtlMap< VertexFormat_t, IMesh * > s_Meshes( DefLessFunc( VertexFormat_t ) );
+	static int s_nStartFrame = -1;
+	static bool s_bWarmed = false;	// this level's main view has been warmed
+	if ( g_nWebOSWarmDone || !webos_warm.GetBool() || !engine->IsInGame() )
+	{
+		if ( !g_nWebOSWarmDone )
+		{
+			s_nStartFrame = -1;
+			s_bWarmed = false;
+		}
+		return;
+	}
+	{
+		// a new level (also after the menu's background level): start over
+		static char s_szLevel[128];
+		const char *pLevel = engine->GetLevelName();
+		if ( pLevel && Q_strcmp( pLevel, s_szLevel ) )
+		{
+			Q_strncpy( s_szLevel, pLevel, sizeof( s_szLevel ) );
+			s_nStartFrame = -1;
+			s_bWarmed = false;
+		}
+	}
+	if ( s_nStartFrame < 0 )
+		s_nStartFrame = gpGlobals->framecount;
+	CMatRenderContextPtr pRC( materials );
+	if ( gpGlobals->framecount - s_nStartFrame > 10 )
+	{
+		// warm-up over for this level: free the meshes; from now on new pairs are misses
+		for ( unsigned short i = s_Meshes.FirstInorder(); i != s_Meshes.InvalidIndex(); i = s_Meshes.NextInorder( i ) )
+			if ( s_Meshes[i] )
+				pRC->DestroyStaticMesh( s_Meshes[i] );
+		s_Meshes.RemoveAll();
+		s_bWarmed = false;
+		s_nStartFrame = -1;
+		g_nWebOSWarmDone = 1;
+		printf( "WARM done at %.2f\n", Plat_FloatTime() );
+		return;
+	}
+	// everything is warmed in one block in the level's first main view (portal depth 0), before the first frame is shown
+	if ( s_bWarmed || CurrentViewID() != VIEW_MAIN || WebOS_PortalDepth() != 0 )
+		return;
+	s_bWarmed = true;
+	const double t0 = Plat_FloatTime();
+	static CUtlMap< IMaterial *, int > s_States( DefLessFunc( IMaterial * ) );
+	WebOS_WarmModelStates( s_States );
+	int nUnused = 0;
+	Vector4D cubeOff[6], cubeOn[6];
+	for ( int k = 0; k < 6; k++ )
+	{
+		cubeOff[k].Init( 0, 0, 0, 0 );
+		cubeOn[k].Init( 0.2f, 0.2f, 0.2f, 0 );
+	}
+	pRC->MatrixMode( MATERIAL_MODEL ); pRC->PushMatrix(); pRC->LoadIdentity();
+	int nMats = 0, nDraws = 0;
+	// views differ in depth-to-alpha (on in the main view and 3D sky, off in portal and other views) and in fog (some
+	// draw with fog off): both values of each here, so a portal view's variants exist before the first portal opens
+	const MaterialFogMode_t eViewFog = pRC->GetFogMode();
+	float flViewFogStart, flViewFogEnd, flViewFogZ;
+	pRC->GetFogDistances( &flViewFogStart, &flViewFogEnd, &flViewFogZ );
+	for ( int nFog = 0; nFog < ( ( eViewFog != MATERIAL_FOG_NONE ) ? 2 : 1 ); nFog++ )
+	for ( int nDepthToAlpha = 0; nDepthToAlpha < 2; nDepthToAlpha++ )
+	{
+	pRC->FogMode( nFog ? MATERIAL_FOG_NONE : eViewFog );
+	// fog off puts the water height into the fog constant: views without water draw with 0
+	pRC->SetFogZ( nFog ? 0.0f : flViewFogZ );
+	pRC->SetIntRenderingParameter( INT_RENDERPARM_WRITE_DEPTH_TO_DESTALPHA, nDepthToAlpha );
+	for ( MaterialHandle_t h = materials->FirstMaterial(); h != materials->InvalidMaterial(); h = materials->NextMaterial( h ) )
+	{
+		IMaterial *pMat = materials->GetMaterial( h );
+		if ( !pMat || pMat->IsErrorMaterial() || !pMat->IsPrecached() )
+			continue;
+		nMats++;
+		const VertexFormat_t base = pMat->GetVertexFormat() & ~( VERTEX_FORMAT_COMPRESSED | VERTEX_BONE_INDEX | VERTEX_BONEWEIGHT( 7 ) );
+		// Model materials get every per-object state. MATERIAL_VAR_MODEL is only set once a model has drawn the
+		// material, so the shader name decides as well.
+		const char *pShaderName = pMat->GetShaderName();
+		const bool bModel = pMat->GetMaterialVarFlag( MATERIAL_VAR_MODEL ) || ( pShaderName &&
+			( !Q_strnicmp( pShaderName, "VertexLitGeneric", 16 ) || !Q_strnicmp( pShaderName, "EyeRefract", 10 ) || !Q_strnicmp( pShaderName, "Eyes", 4 ) ||
+			  !Q_strnicmp( pShaderName, "Skin", 4 ) || !Q_strnicmp( pShaderName, "Teeth", 5 ) ) );
+		if ( !bModel )
+		{
+			IMesh *pMesh = WebOS_WarmMeshFor( pRC, s_Meshes, base, pMat );
+			if ( pMesh )
+			{
+				// particle sprites: the renderer sets $orientation (a vertex shader combo) right before it draws, so
+				// make all three (0 camera, 1 around z, 2 flat), then restore (var writes are queued in order)
+				bool bFound = false;
+				IMaterialVar *pOrient = ( pShaderName && !Q_stricmp( pShaderName, "Spritecard" ) ) ? pMat->FindVar( "$orientation", &bFound, false ) : NULL;
+				if ( !bFound )
+					pOrient = NULL;
+				const int nOrientOld = pOrient ? pOrient->GetIntValue() : 0;
+				for ( int nOrient = 0; nOrient < ( pOrient ? 3 : 1 ); nOrient++ )
+				{
+					if ( pOrient )
+						pOrient->SetIntValue( nOrient );
+					pRC->Bind( pMat );
+					pMesh->Draw();
+					nDraws++;
+				}
+				if ( pOrient )
+					pOrient->SetIntValue( nOrientOld );
+			}
+			continue;
+		}
+		// nSkin: 0 static, 1 skinned, 2 static prop (colour mesh); only the states the loaded models draw it in
+		unsigned short iState = s_States.Find( pMat );
+		const int nStates = ( iState != s_States.InvalidIndex() ) ? s_States[iState] : ( WARM_STATIC | WARM_SKINNED | WARM_PROP );
+		if ( iState == s_States.InvalidIndex() && nFog == 0 && nDepthToAlpha == 0 )
+			nUnused++;
+		for ( int nSkin = 0; nSkin < 3; nSkin++ )
+			for ( int nComp = 0; nComp < 2; nComp++ )
+			{
+				if ( !( nStates & ( 1 << nSkin ) ) )
+					continue;
+				IMesh *pMesh = WebOS_WarmMeshFor( pRC, s_Meshes, base | ( nComp ? VERTEX_FORMAT_COMPRESSED : 0 ) | ( nSkin == 1 ? ( VERTEX_BONE_INDEX | VERTEX_BONEWEIGHT( 2 ) ) : 0 ), pMat );
+				if ( !pMesh )
+					continue;
+				pRC->SetNumBoneWeights( nSkin == 1 ? 2 : 0 );
+				IMesh *pColor = ( nSkin == 2 ) ? WebOS_WarmMeshFor( pRC, s_Meshes, VERTEX_COLOR, NULL ) : NULL;
+				pMesh->SetColorMesh( pColor, 0 );
+				for ( int nLights = 0; nLights <= 4; nLights++ )
+					for ( int nAmb = 0; nAmb < 2; nAmb++ )
+					{
+						for ( int l = 0; l < 4; l++ )
+						{
+							LightDesc_t d;
+							if ( l < nLights )
+								d.InitPoint( Vector( 0, 0, 10 + l ), Vector( 1, 1, 1 ) );
+							else
+								d.m_Type = MATERIAL_LIGHT_DISABLE;
+							pRC->SetLight( l, d );
+						}
+						pRC->SetAmbientLightCube( nAmb ? cubeOn : cubeOff );
+						pRC->Bind( pMat );
+						pMesh->Draw();
+						nDraws++;
+					}
+				pMesh->SetColorMesh( NULL, 0 );
+			}
+	}
+	}
+	pRC->FogMode( eViewFog );
+	pRC->SetFogZ( flViewFogZ );
+	pRC->SetIntRenderingParameter( INT_RENDERPARM_WRITE_DEPTH_TO_DESTALPHA, 1 );	// the main view's own value
+	pRC->SetNumBoneWeights( 0 );
+	pRC->DisableAllLocalLights();
+	pRC->SetAmbientLightCube( cubeOff );
+	pRC->MatrixMode( MATERIAL_MODEL ); pRC->PopMatrix();
+	printf( "WARM view %d at %.2f: %d materials (%d used by models, %d model-shader ones no model uses), %d draws, %.0f ms (queued)\n", CurrentViewID(),
+		t0, nMats, s_States.Count(), nUnused, nDraws, ( Plat_FloatTime() - t0 ) * 1000.0 );
+}
+#endif
+
 void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 {
+#ifdef PLATFORM_WEBOS
+	CMatRenderContextPtr pWebOSPixRC( materials );
+	CWebOSPIXEvent webosPix( pWebOSPixRC, "OpaqueRenderables" );	// GPU job timeline marker
+#endif
+	WEBOS_PHASE_LVL( "view DrawOpaqueRenderables" );
 	VPROF_BUDGET("CViewRender::DrawOpaqueRenderables", "DrawOpaqueRenderables" );
 
 	if( !r_drawopaquerenderables.GetBool() )
@@ -4099,6 +4376,10 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 	//
 	RopeManager()->DrawRenderCache( DepthMode );
 	g_pParticleSystemMgr->DrawRenderCache( DepthMode );
+#ifdef PLATFORM_WEBOS
+	if ( DepthMode == DEPTH_MODE_NORMAL )
+		WebOS_WarmInView();	// first frames of a level: make every shader pair this view can need
+#endif
 }
 
 
@@ -4216,6 +4497,10 @@ static inline void DrawTranslucentRenderable( IClientRenderable *pEnt, bool twoP
 //-----------------------------------------------------------------------------
 void CRendering3dView::DrawTranslucentRenderablesNoWorld( bool bInSkybox )
 {
+#ifdef PLATFORM_WEBOS
+	CMatRenderContextPtr pWebOSPixRC( materials );
+	CWebOSPIXEvent webosPix( pWebOSPixRC, "TranslucentsNoWorld" );	// GPU job timeline marker
+#endif
 	VPROF( "CViewRender::DrawTranslucentRenderablesNoWorld" );
 
 	if ( !m_pMainView->ShouldDrawEntities() || !r_drawtranslucentrenderables.GetBool() )
@@ -4294,6 +4579,11 @@ void CRendering3dView::DrawNoZBufferTranslucentRenderables( void )
 //-----------------------------------------------------------------------------
 void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth )
 {
+#ifdef PLATFORM_WEBOS
+	CMatRenderContextPtr pWebOSPixRC( materials );
+	CWebOSPIXEvent webosPix( pWebOSPixRC, "Translucents" );	// GPU job timeline marker
+#endif
+	WEBOS_PHASE_LVL( "view DrawTranslucentRenderables" );
 	const ClientWorldListInfo_t& info = *m_pWorldListInfo;
 
 #ifdef PORTAL //if we're in the portal mod, we need to make a detour so we can render portal views using stencil areas
@@ -4307,12 +4597,13 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 
 			//reset visibility
 			unsigned int iVisFlags = 0;
-			m_pMainView->SetupVis( *this, iVisFlags, m_pCustomVisibility );		
+			{ WEBOS_PHASE( "view SetupVis again after portals" ); m_pMainView->SetupVis( *this, iVisFlags, m_pCustomVisibility ); }
 
 			//recreate drawlists (since I can't find an easy way to backup the originals)
 			{
 				SafeRelease( m_pWorldRenderList );
 				SafeRelease( m_pWorldListInfo );
+				WEBOS_PHASE( "view rebuild world lists after portals" );
 				BuildWorldRenderLists( ((m_DrawFlags & DF_DRAW_ENTITITES) != 0), m_pCustomVisibility ? m_pCustomVisibility->m_iForceViewLeaf : -1, false );
 
 				AssertMsg( m_DrawFlags & DF_DRAW_ENTITITES, "It shouldn't be possible to get here if this wasn't set, needs special case investigation" );
@@ -5287,8 +5578,18 @@ void CBaseWorldView::DrawSetup( float waterHeight, int nSetupFlags, float waterZ
 }
 
 
+#if defined( PLATFORM_WEBOS ) && defined( PORTAL )
+// The invalidation below is for games whose local player animates differently in the shadow-texture pass than in the
+// view (first-person bodies). In Portal the bone inputs are fixed for the frame, so invalidating around every world
+// view (main and each portal view) only recomputes the same bones of the player and the portal gun (~0.3 ms each).
+static ConVar webos_reuse_player_bones( "webos_reuse_player_bones", "1", 0, "webOS: keep the local player's bones for the whole frame instead of recomputing them around every view's shadow pass" );
+#endif
 void MaybeInvalidateLocalPlayerAnimation()
 {
+#if defined( PLATFORM_WEBOS ) && defined( PORTAL )
+	if ( webos_reuse_player_bones.GetBool() )
+		return;
+#endif
 	C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
 	if ( ( pPlayer != NULL ) && pPlayer->InFirstPersonView() )
 	{
@@ -5357,6 +5658,10 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 
 	if ( m_DrawFlags & DF_DRAW_ENTITITES )
 	{
+#ifdef PORTAL
+		if ( (g_CurrentViewID == VIEW_MAIN) && ShouldDrawPortals() ) // the same view then draws the portals with stencils (DrawTranslucentRenderables)
+			g_pPortalRender->DrawEarlyZPortals( m_pMainView, m_DrawFlags );
+#endif
 		DrawWorld( waterZAdjust );
 		DrawOpaqueRenderables( DepthMode );
 

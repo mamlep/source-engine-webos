@@ -2686,6 +2686,16 @@ FileHandle_t CBaseFileSystem::OpenEx( const char *pFileName, const char *pOption
 	// FIXME: call createdirhierarchy upon opening for write.
 	if ( strstr( pOptions, "r" ) && !strstr( pOptions, "+" ) )
 	{
+#ifdef PLATFORM_WEBOS
+		WebOS_HitchNoteFile( pFileName );
+		if ( ThreadInMainThread() )
+		{
+			const double t0 = Plat_FloatTime();
+			FileHandle_t h = OpenForRead( pFileName, pOptions, flags, pathID, ppszResolvedFilename );
+			WebOS_HitchAdd( WEBOS_HITCH_FS_MAIN_US, (int)( ( Plat_FloatTime() - t0 ) * 1e6 ) );
+			return h;
+		}
+#endif
 		return OpenForRead( pFileName, pOptions, flags, pathID, ppszResolvedFilename );
 	}
 
@@ -2894,6 +2904,16 @@ int CBaseFileSystem::ReadEx( void *pOutput, int destSize, int size, FileHandle_t
 	{
 		return 0;
 	}
+#ifdef PLATFORM_WEBOS
+	WebOS_HitchAdd( WEBOS_HITCH_READ_KB, size >> 10 );
+	if ( ThreadInMainThread() )
+	{
+		const double t0 = Plat_FloatTime();
+		const int n = ((CFileHandle*)file)->Read(pOutput, destSize, size );
+		WebOS_HitchAdd( WEBOS_HITCH_FS_MAIN_US, (int)( ( Plat_FloatTime() - t0 ) * 1e6 ) );
+		return n;
+	}
+#endif
 	return ((CFileHandle*)file)->Read(pOutput, destSize, size );
 }
 

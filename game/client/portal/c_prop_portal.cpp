@@ -186,6 +186,7 @@ static C_PortalInitHelper s_PortalInitHelper;
 C_Prop_Portal::C_Prop_Portal( void )
 {
 	TransformedLighting.m_LightShadowHandle = CLIENTSHADOW_INVALID_HANDLE;
+	TransformedLighting.m_pEntityLight = NULL;
 	CProp_Portal_Shared::AllPortals.AddToTail( this );
 }
 
@@ -582,6 +583,10 @@ void C_Prop_Portal::OnDataChanged( DataUpdateType_t updateType )
 			//CPortal_PhysicsEnvironmentMgr::CreateEnvironment( this );
 
 			m_fOpenAmount = 0.0f;
+#ifdef PLATFORM_WEBOS
+			// log marker: a portal starts opening here (to line up STALL / HITCH lines with portal shots)
+			printf( "PORTALOPEN %s portal at %.2f (linked %d)\n", m_bIsPortal2 ? "orange" : "blue", Plat_FloatTime(), pRemote ? 1 : 0 );
+#endif
 			//m_fStaticAmount = 1.0f; // This will cause the portal we are opening to show the static effect
 			SetNextClientThink( CLIENT_THINK_ALWAYS ); //we need this to help open up
 

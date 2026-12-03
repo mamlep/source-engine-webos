@@ -1592,6 +1592,22 @@ void C_OP_RenderSpritesTrail::Render( IMatRenderContext *pRenderContext, CPartic
 		for( int i = 0; i < nParticlesInBatch; i++ )
 		{
 			int hParticle = (--pSortList)->m_nIndex;
+#if defined( __GNUC__ )
+			// Particles are visited back to front (no memory order) and each reads five attribute streams; an
+			// in-order core stalls on those loads. Prefetch the particle four steps ahead; nothing computed changes.
+			if ( i + 4 < nParticlesInBatch )
+			{
+				const int nAheadGroup = pSortList[-4].m_nIndex / 4;
+				__builtin_prefetch( &info.m_pXYZ[ nAheadGroup * info.m_nXYZStride ] );
+				__builtin_prefetch( &info.m_pXYZ[ nAheadGroup * info.m_nXYZStride + 2 ] );
+				__builtin_prefetch( &info.m_pPrevXYZ[ nAheadGroup * info.m_nPrevXYZStride ] );
+				__builtin_prefetch( &info.m_pPrevXYZ[ nAheadGroup * info.m_nPrevXYZStride + 2 ] );
+				__builtin_prefetch( &info.m_pRGB[ nAheadGroup * info.m_nRGBStride ] );
+				__builtin_prefetch( &info.m_pRGB[ nAheadGroup * info.m_nRGBStride + 2 ] );
+				__builtin_prefetch( &info.m_pCreationTimeStamp[ nAheadGroup * info.m_nCreationTimeStride ] );
+				__builtin_prefetch( &info.m_pLength[ nAheadGroup * info.length_stride ] );
+			}
+#endif
 			RenderSpriteTrail( meshBuilder, info, hParticle, vecCameraPos, flOODt, pSortList );
 		}
 		meshBuilder.End();

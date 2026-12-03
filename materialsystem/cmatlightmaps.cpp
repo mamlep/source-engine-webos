@@ -106,6 +106,25 @@ void CMatLightmaps::EnumerateMaterials( void )
 //-----------------------------------------------------------------------------
 // Gets the maximum lightmap page size...
 //-----------------------------------------------------------------------------
+#ifdef PLATFORM_WEBOS
+// env WEBOS_LIGHTMAP_PAGE="W H" overrides (default 1024 1024; the engine default is 512 256)
+static int WebOS_LightmapPageSize( int nAxis )
+{
+	static int s_nSize[2] = { 0, 0 };
+	if ( !s_nSize[0] )
+	{
+		int w = 1024, h = 1024;
+		const char *pEnv = getenv( "WEBOS_LIGHTMAP_PAGE" );
+		if ( pEnv )
+			sscanf( pEnv, "%d %d", &w, &h );
+		s_nSize[0] = clamp( w, 256, 4096 );
+		s_nSize[1] = clamp( h, 256, 4096 );
+		printf( "WEBOS lightmap page size: %dx%d\n", s_nSize[0], s_nSize[1] );
+	}
+	return s_nSize[nAxis];
+}
+#endif
+
 int CMatLightmaps::GetMaxLightmapPageWidth() const
 {
 	// FIXME: It's unclear which we want here.
@@ -118,6 +137,10 @@ int CMatLightmaps::GetMaxLightmapPageWidth() const
 	// We need to go to 512x256 textures because that's the only way bumped
 	// lighting on displacements can work given the 128x128 allowance..
 	int nWidth = 512;
+#ifdef PLATFORM_WEBOS
+	// bigger pages -> fewer (material, page) sort groups -> fewer world draw calls
+	nWidth = WebOS_LightmapPageSize( 0 );
+#endif
 	if ( nWidth > HardwareConfig()->MaxTextureWidth() )
 		nWidth = HardwareConfig()->MaxTextureWidth();
 
@@ -130,6 +153,9 @@ int CMatLightmaps::GetMaxLightmapPageWidth() const
 int CMatLightmaps::GetMaxLightmapPageHeight() const
 {
 	int nHeight = 256;
+#ifdef PLATFORM_WEBOS
+	nHeight = WebOS_LightmapPageSize( 1 );
+#endif
 
 	if ( nHeight > HardwareConfig()->MaxTextureHeight() )
 		nHeight = HardwareConfig()->MaxTextureHeight();

@@ -258,6 +258,10 @@ bool CEngine::FilterTime( float dt )
 	}
 
 	float fps = fps_max.GetFloat();
+#ifdef PLATFORM_WEBOS
+	extern float WebOS_FpsLimit( float flFps );
+	fps = WebOS_FpsLimit( fps );	// webos_panelrate.cpp: webos_fps_target on the SDL/EGL path
+#endif
 	if ( fps > 0.0f )
 	{
 		// Limit fps to withing tolerable range
@@ -291,6 +295,36 @@ void CEngine::Frame( void )
 {
 	// yield the CPU for a little while when paused, minimized, or not the focus
 	// FIXME:  Move this to main windows message pump?
+#ifdef PLATFORM_WEBOS
+	{
+		// webOS keeps the app running when the user leaves it (Home, another input). Pause the game
+		// and idle at a few frames per second until the app is brought back.
+		static bool s_bHiddenPause = false;
+		static bool s_bWePaused = false;	// only undo a pause this code made (the user may have paused before leaving)
+		const bool bHidden = !game->IsActiveApp();
+		if ( bHidden != s_bHiddenPause )
+		{
+			s_bHiddenPause = bHidden;
+			if ( bHidden )
+			{
+				s_bWePaused = sv.IsActive() && !sv.IsMultiplayer() && !sv.IsPaused();
+				if ( s_bWePaused )
+					Cbuf_AddText( "setpause\n" );
+			}
+			else if ( s_bWePaused )
+			{
+				s_bWePaused = false;
+				if ( sv.IsActive() && !sv.IsMultiplayer() )
+					Cbuf_AddText( "unpause\n" );
+			}
+			printf( "WEBOS app %s\n", bHidden ? "hidden: paused" : "visible: resumed" );
+			extern void WebOS_PanelHzForeground( bool bForeground );
+			WebOS_PanelHzForeground( !bHidden );	// webos_panelrate.cpp: flip divider 2 in the background
+		}
+		if ( bHidden )
+			g_pInputSystem->SleepUntilInput( 250 );
+	}
+#endif
 	if ( IsPC() && !game->IsActiveApp() && !sv.IsDedicated() && engine_no_focus_sleep.GetInt() > 0 )
 	{
 		VPROF_BUDGET( "Sleep", VPROF_BUDGETGROUP_SLEEPING );

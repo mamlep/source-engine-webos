@@ -1796,6 +1796,27 @@ private:
 
 #if PIX_ENABLE
 #	define PIXEVENT PIXEvent _pixEvent
+#elif defined( PLATFORM_WEBOS )
+// webOS: the renderer's PIX events become GPU job timeline markers, sent only while the timeline records
+// (g_nWebOSGpuTL, togl glthread.cpp); otherwise one flag test
+class CWebOSPIXEvent
+{
+public:
+	CWebOSPIXEvent( IMatRenderContext *pRenderContext, const char *szName )
+	{
+		m_pRenderContext = g_nWebOSGpuTL ? pRenderContext : NULL;
+		if ( m_pRenderContext )
+			m_pRenderContext->BeginPIXEvent( PIX_VALVE_ORANGE, szName );
+	}
+	~CWebOSPIXEvent()
+	{
+		if ( m_pRenderContext )
+			m_pRenderContext->EndPIXEvent();
+	}
+private:
+	IMatRenderContext *m_pRenderContext;
+};
+#	define PIXEVENT CWebOSPIXEvent _pixEvent
 #else
 #	define PIXEVENT 
 #endif

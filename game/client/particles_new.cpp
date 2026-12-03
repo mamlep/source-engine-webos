@@ -503,6 +503,7 @@ void CNewParticleEffect::DebugDrawBbox ( bool bCulled )
 //-----------------------------------------------------------------------------
 int CNewParticleEffect::DrawModel( int flags )
 {
+	WEBOS_PHASE( "view particle DrawModel" );
 	VPROF_BUDGET( "CNewParticleEffect::DrawModel", VPROF_BUDGETGROUP_PARTICLE_RENDERING );
 	if ( r_DrawParticles.GetBool() == false )
 		return 0;

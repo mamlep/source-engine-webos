@@ -404,7 +404,9 @@ HRESULT IDirect3DDevice9::CreateTexture(UINT Width,UINT Height,UINT Levels,DWORD
 	
 	if (Usage & D3DUSAGE_DYNAMIC)
 	{
+#ifndef PLATFORM_WEBOS	// PBO-mapped partial updates corrupt lightmaps and font pages on Mali: use the client-memory path
 		key.m_texFlags |= kGLMTexDynamic;
+#endif
 	}
 	
 	if (Usage & D3DUSAGE_TEXTURE_SRGB)
@@ -617,7 +619,9 @@ HRESULT IDirect3DDevice9::CreateCubeTexture(UINT EdgeLength,UINT Levels,DWORD Us
 		
 	if (Usage & D3DUSAGE_DYNAMIC)
 	{
+#ifndef PLATFORM_WEBOS	// PBO-mapped partial updates corrupt lightmaps and font pages on Mali: use the client-memory path
 		key.m_texFlags |= kGLMTexDynamic;
+#endif
 	}
 	
 	if (Usage & D3DUSAGE_TEXTURE_SRGB)
@@ -823,7 +827,9 @@ HRESULT IDirect3DDevice9::CreateVolumeTexture(UINT Width,UINT Height,UINT Depth,
 	
 	if (Usage & D3DUSAGE_DYNAMIC)
 	{
+#ifndef PLATFORM_WEBOS	// PBO-mapped partial updates corrupt lightmaps and font pages on Mali: use the client-memory path
 		key.m_texFlags |= kGLMTexDynamic;
+#endif
 	}
 	
 	if (Usage & D3DUSAGE_TEXTURE_SRGB)
@@ -1206,7 +1212,12 @@ static void FillD3DCaps9( const GLMRendererInfoFields &glmRendererInfo, D3DCAPS9
 	pCaps->FakeSRGBWrite			=	true;//!glmRendererInfo.m_hasGammaWrites;
 	pCaps->CanDoSRGBReadFromRTs		=	true;//!glmRendererInfo.m_cantAttachSRGB;
 	pCaps->MixedSizeTargets			=	glmRendererInfo.m_hasMixedAttachmentSizes;
+#ifdef PLATFORM_WEBOS
+	// RGBA16 textures are uploaded as RGBA16F (see WriteRGBA16AsHalf), which enables integer HDR
+	pCaps->SupportInt16Format = true;
+#else
 	pCaps->SupportInt16Format = gGL->m_bHave_GL_EXT_texture_norm16;
+#endif
 #endif
 }
 
@@ -2525,9 +2536,15 @@ IDirect3DDevice9::IDirect3DDevice9() :
 	m_nValidMarker( D3D_DEVICE_VALID_MARKER )
 {
 }
+#ifdef PLATFORM_WEBOS
+static void WebOS_DeviceGone( IDirect3DDevice9 *pDevice );
+#endif
 IDirect3DDevice9::~IDirect3DDevice9()
 {
 	Assert( m_nValidMarker == D3D_DEVICE_VALID_MARKER );
+#ifdef PLATFORM_WEBOS
+	WebOS_DeviceGone( this );
+#endif
 #if GL_BATCH_PERF_ANALYSIS && GL_BATCH_PERF_ANALYSIS_WRITE_PNGS
 	delete m_pBatch_vis_bitmap;
 #endif
@@ -2935,6 +2952,21 @@ HRESULT IDirect3DDevice9::Present(CONST RECT* pSourceRect,CONST RECT* pDestRect,
 	GL_PUBLIC_ENTRYPOINT_CHECKS( this );
 			
 	TOGL_NULL_DEVICE_CHECK;
+
+#ifdef PLATFORM_WEBOS
+	{
+		// program binary cache: every 64 presents and at the end of each level load (g_nWebOSPrelinkSeq), let
+		// WebOS_PackFlushIdle (cglmprogram.cpp) write the VPK directory in the background if it has new entries
+		static int s_nSeenSeq = 0, s_nPoll = 0;
+		const int nSeq = __atomic_load_n( &g_nWebOSPrelinkSeq, __ATOMIC_ACQUIRE );
+		if ( ( s_nPoll++ & 63 ) == 32 || nSeq != s_nSeenSeq )
+		{
+			s_nSeenSeq = nSeq;
+			extern void WebOS_PackFlushIdle();
+			WebOS_PackFlushIdle();
+		}
+	}
+#endif
 
 	if ( m_bFBODirty )
 	{
@@ -3598,6 +3630,68 @@ HRESULT IDirect3DDevice9::GetFrontBufferData(UINT iSwapChain,IDirect3DSurface9* 
 	return S_OK;
 }
 
+#ifdef PLATFORM_WEBOS
+// Frame alias. Bloom reads the finished frame once (the quarter-size downsample), and the engine copies the back
+// buffer to _rt_FullFrameFB for that: a full-screen pass on the GPU. When the client arms the alias
+// (WebOS_GL_FrameAliasBegin), the next full-size copy out of the back buffer is skipped and its destination texture
+// samples the back buffer texture itself until WebOS_GL_FrameAliasEnd. The client must not draw into the back buffer
+// in between.
+CGLMTex *g_pWebOSAliasTex = NULL, *g_pWebOSAliasSrc = NULL;
+static bool s_bWebOSAliasArmed = false;
+static IDirect3DDevice9 *s_pWebOSAliasDevice = NULL;	// the device the client hooks act on (set by the first alias)
+static void WebOS_DeviceGone( IDirect3DDevice9 *pDevice )
+{
+	if ( s_pWebOSAliasDevice != pDevice )
+		return;
+	s_pWebOSAliasDevice = NULL;
+	s_bWebOSAliasArmed = false;
+	g_pWebOSAliasTex = g_pWebOSAliasSrc = NULL;
+}
+void IDirect3DDevice9::WebOS_SetFrameAlias( CGLMTex *pTex, CGLMTex *pSrc )
+{
+	CGLMTex *pOld = g_pWebOSAliasTex;
+	g_pWebOSAliasTex = pTex;
+	g_pWebOSAliasSrc = pSrc;
+	// samplers that already have the texture bound must follow
+	for ( int i = 0; i < GLM_SAMPLER_COUNT; i++ )
+	{
+		CGLMTex *pBound = m_textures[i] ? m_textures[i]->m_tex : NULL;
+		if ( pBound && ( pBound == pTex || pBound == pOld ) )
+			m_ctx->SetSamplerTex( i, ( pBound == pTex ) ? pSrc : pBound );
+	}
+}
+extern "C" __attribute__(( visibility( "default" ) )) void WebOS_GL_FrameAliasBegin()
+{
+	s_bWebOSAliasArmed = true;
+}
+extern "C" __attribute__(( visibility( "default" ) )) void WebOS_GL_FrameAliasEnd()
+{
+	s_bWebOSAliasArmed = false;
+	if ( g_pWebOSAliasTex && s_pWebOSAliasDevice )
+		s_pWebOSAliasDevice->WebOS_SetFrameAlias( NULL, NULL );
+}
+// Called by the client once the scene is complete and only bloom add / HUD draws remain: the rest of the frame is
+// drawn straight into the window (GLMContext::WebOS_WindowPassBegin). Ignored unless the engine is drawing into the
+// back buffer (not a screenshot or monitor render target).
+extern bool g_bWebOSWinPass;
+void IDirect3DDevice9::WebOS_WindowPassBegin( bool bFused )
+{
+	// the fused variant is unconditional: the client has checked that it draws into the back buffer
+	if ( bFused || ( m_pRenderTargets[0] && m_pRenderTargets[0] == m_pDefaultColorSurface && !m_pRenderTargets[1] ) )
+		m_ctx->WebOS_WindowPassBegin( bFused );
+}
+extern "C" __attribute__(( visibility( "default" ) )) void WebOS_GL_WindowPassBegin()
+{
+	if ( s_pWebOSAliasDevice )
+		s_pWebOSAliasDevice->WebOS_WindowPassBegin( false );
+}
+extern "C" __attribute__(( visibility( "default" ) )) void WebOS_GL_WindowPassBeginFused()
+{
+	if ( s_pWebOSAliasDevice )
+		s_pWebOSAliasDevice->WebOS_WindowPassBegin( true );
+}
+#endif
+
 HRESULT IDirect3DDevice9::StretchRect(IDirect3DSurface9* pSourceSurface,CONST RECT* pSourceRect,IDirect3DSurface9* pDestSurface,CONST RECT* pDestRect,D3DTEXTUREFILTERTYPE Filter)
 {
 	GL_BATCH_PERF_CALL_TIMER;
@@ -3616,6 +3710,31 @@ HRESULT IDirect3DDevice9::StretchRect(IDirect3DSurface9* pSourceSurface,CONST RE
 	CGLMTex	*dstTex = pDestSurface->m_tex;
 	int dstSliceIndex = dstTex->CalcSliceIndex( pDestSurface->m_face, pDestSurface->m_mip );
 	GLMTexLayoutSlice *dstSlice = &dstTex->m_layout->m_slices[ dstSliceIndex ];
+#ifdef PLATFORM_WEBOS
+	if ( g_bWebOSWinPass && pSourceSurface == m_pDefaultColorSurface )
+	{
+		static bool s_bWarned = false;
+		if ( !s_bWarned )
+		{
+			s_bWarned = true;
+			printf( "WEBOS window pass: the back buffer was copied after the final pass began (the copy has the scene only, no bloom or HUD)\n" );
+		}
+	}
+	if ( s_bWebOSAliasArmed )
+	{
+		s_bWebOSAliasArmed = false;
+		const bool bFullSrc = !pSourceRect || ( pSourceRect->left == 0 && pSourceRect->top == 0 && pSourceRect->right == srcSlice->m_xSize && pSourceRect->bottom == srcSlice->m_ySize );
+		const bool bFullDst = !pDestRect || ( pDestRect->left == 0 && pDestRect->top == 0 && pDestRect->right == dstSlice->m_xSize && pDestRect->bottom == dstSlice->m_ySize );
+		if ( pSourceSurface == m_pDefaultColorSurface && srcTex != dstTex && srcTex->m_rboName == 0 && dstTex->m_rboName == 0 && bFullSrc && bFullDst
+			&& srcSlice->m_xSize == dstSlice->m_xSize && srcSlice->m_ySize == dstSlice->m_ySize && pSourceSurface->m_mip == 0 && pDestSurface->m_mip == 0
+			&& srcTex->m_texGLTarget == dstTex->m_texGLTarget )
+		{
+			s_pWebOSAliasDevice = this;
+			WebOS_SetFrameAlias( dstTex, srcTex );
+			return S_OK;
+		}
+	}
+#endif
 
 	if ( dstTex->m_rboName != 0 )
 	{
@@ -3853,6 +3972,9 @@ static int ShadowDepthSamplerMaskFromName( const char *pName )
 HRESULT IDirect3DDevice9::CreatePixelShader(CONST DWORD* pFunction,IDirect3DPixelShader9** ppShader, const char *pShaderName, char *pDebugLabel, const uint32 *pCentroidMask )
 {
 	GL_BATCH_PERF_CALL_TIMER;
+#ifdef PLATFORM_WEBOS
+	struct WebOSCreateTimer_t { double t0; WebOSCreateTimer_t() : t0( Plat_FloatTime() ) {} ~WebOSCreateTimer_t() { WebOS_HitchAdd( WEBOS_HITCH_SHADER_CREATES, 1 ); WebOS_HitchAdd( WEBOS_HITCH_SHADER_CREATE_US, (int)( ( Plat_FloatTime() - t0 ) * 1e6 ) ); } } webosCreateTimer;	// hitch attribution
+#endif
 	GL_PUBLIC_ENTRYPOINT_CHECKS( this );
 	HRESULT	result = D3DERR_INVALIDCALL;
 	*ppShader = NULL;
@@ -4142,6 +4264,9 @@ HRESULT IDirect3DDevice9::SetPixelShaderConstantI(UINT StartRegister,CONST int* 
 HRESULT IDirect3DDevice9::CreateVertexShader(CONST DWORD* pFunction, IDirect3DVertexShader9** ppShader, const char *pShaderName, char *pDebugLabel)
 {
 	GL_BATCH_PERF_CALL_TIMER;
+#ifdef PLATFORM_WEBOS
+	struct WebOSCreateTimer_t { double t0; WebOSCreateTimer_t() : t0( Plat_FloatTime() ) {} ~WebOSCreateTimer_t() { WebOS_HitchAdd( WEBOS_HITCH_SHADER_CREATES, 1 ); WebOS_HitchAdd( WEBOS_HITCH_SHADER_CREATE_US, (int)( ( Plat_FloatTime() - t0 ) * 1e6 ) ); } } webosCreateTimer;	// hitch attribution
+#endif
 	GL_PUBLIC_ENTRYPOINT_CHECKS( this );
 	HRESULT	result = D3DERR_INVALIDCALL;
 	*ppShader = NULL;
@@ -5362,7 +5487,13 @@ HRESULT IDirect3DDevice9::DrawIndexedPrimitive( D3DPRIMITIVETYPE Type, INT BaseV
 	{
 		GL_BATCH_PERF_CALL_TIMER;
 								
+#ifdef PLATFORM_WEBOS
+		double flFlushStart = g_bWebOSStatTimes ? Plat_FloatTime() : 0.0;
+#endif
 		m_ctx->FlushDrawStates( MinVertexIndex, MinVertexIndex + NumVertices - 1, BaseVertexIndex );
+#ifdef PLATFORM_WEBOS
+		if ( g_bWebOSStatTimes ) g_flWebOSStatFlushTime += Plat_FloatTime() - flFlushStart;
+#endif
 
 		{
 #if !GL_TELEMETRY_ZONES && GL_BATCH_TELEMETRY_ZONES

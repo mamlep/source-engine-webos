@@ -871,6 +871,21 @@ SpewRetval_t Sys_SpewFunc( SpewType_t spewType, const char *pMsg )
 	// for understanding slowdowns.
 	ETWMark1I( pMsg, spewType );
 
+#ifdef PLATFORM_WEBOS
+	{
+		// Console text also goes to stdout, which the launcher script writes to its log. On by default;
+		// WEBOS_CONSOLE_LOG=0 turns it off. -textmode prints it below already.
+		static int s_nToStdout = -1;
+		if ( s_nToStdout < 0 )
+		{
+			const char *pOpt = getenv( "WEBOS_CONSOLE_LOG" );
+			s_nToStdout = ( pOpt && !atoi( pOpt ) ) ? 0 : 1;
+			printf( "WEBOS console text to the log: %s\n", s_nToStdout ? "on" : "off (WEBOS_CONSOLE_LOG=0)" );
+		}
+		if ( s_nToStdout && !suppress && !g_bTextMode )
+			fputs( pMsg, stdout );
+	}
+#endif
 	if ( !suppress )
 	{
 		// If this is a dedicated server, then we have taken over its spew function, but we still

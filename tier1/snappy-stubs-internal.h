@@ -120,7 +120,10 @@ static const int64 kint64max = static_cast<int64>(0x7FFFFFFFFFFFFFFFLL);
 //
 // This is a mess, but there's not much we can do about it.
 
-#elif defined(__arm__) && \
+// Not used on ARM either: dereferencing a cast pointer promises alignment the data does not have, and GCC -O3
+// vectorises such loops into aligned NEON loads that fault (SIGBUS). The memcpy versions below compile to the same
+// single unaligned load on ARMv7.
+#elif 0 && defined(__arm__) && \
       !defined(__ARM_ARCH_4__) && \
       !defined(__ARM_ARCH_4T__) && \
       !defined(__ARM_ARCH_5__) && \

@@ -717,6 +717,69 @@ ConVar gl_minimize_rt_tex ( "gl_minimize_rt_tex", "0" );	// if 1, set the GL_TEX
 ConVar gl_minimize_all_tex ( "gl_minimize_all_tex", "1" );	// if 1, set the GL_TEXTURE_MINIMIZE_STORAGE_APPLE texture parameter to cut off mipmaps for textures which are unmipped
 ConVar gl_minimize_tex_log ( "gl_minimize_tex_log", "0" );	// if 1, printf the names of the tex that got minimized
 
+#ifdef PLATFORM_WEBOS
+// Texture side of the memory profiler (tier0/memstd.cpp): tracks the live textures so that WebOS_TexDump can sum
+// their GL storage and CPU copies by kind and name.
+#include <set>
+#include <map>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <mutex>
+static std::set< CGLMTex * > *s_pWebOSLiveTex;
+static std::mutex s_WebOSLiveTexLock;
+static void WebOS_TexLive( CGLMTex *t, bool bAdd )
+{
+	std::lock_guard< std::mutex > l( s_WebOSLiveTexLock );
+	if ( !s_pWebOSLiveTex )
+		s_pWebOSLiveTex = new std::set< CGLMTex * >;
+	if ( bAdd ) s_pWebOSLiveTex->insert( t ); else s_pWebOSLiveTex->erase( t );
+}
+void WebOS_TexDump( const char *pPath )
+{
+	FILE *f = fopen( pPath, "w" );
+	if ( !f )
+		return;
+	struct Sum { long long gl = 0, cpu = 0; int n = 0; };
+	std::map< std::string, Sum > by;
+	long long nGL = 0, nCPU = 0;
+	{
+		std::lock_guard< std::mutex > l( s_WebOSLiveTexLock );
+		if ( s_pWebOSLiveTex )
+			for ( CGLMTex *t : *s_pWebOSLiveTex )
+			{
+				const GLMTexLayout *lay = t->m_layout;
+				const long long g = lay ? lay->m_storageTotalSize : 0;
+				const long long c = t->m_backing ? g : 0;
+				std::string k;
+				const char *lab = t->m_debugLabel ? t->m_debugLabel : "";
+				if ( lay && ( lay->m_key.m_texFlags & kGLMTexRenderable ) ) k = "RT ";
+				else if ( t->m_texGLTarget == GL_TEXTURE_CUBE_MAP ) k = "cube ";
+				else if ( t->m_texGLTarget == GL_TEXTURE_3D ) k = "3d ";
+				else k = "2d ";
+				// name class: the first two path components (or the whole bracketed name prefix)
+				const char *e = lab;
+				int nSlash = 0;
+				while ( *e && *e != ' ' && !( *e == '/' && ++nSlash == 2 ) && !( lab[0] == '[' && *e == ']' ) ) e++;
+				k.append( lab, e - lab );
+				Sum &s2 = by[k];
+				s2.gl += g; s2.cpu += c; s2.n++;
+				nGL += g; nCPU += c;
+			}
+	}
+	fprintf( f, "TEXTOTAL GL storage %lld KB, CPU copies %lld KB\n", nGL / 1024, nCPU / 1024 );
+	std::vector< std::pair< long long, std::string > > v;
+	for ( auto &it : by ) v.push_back( std::make_pair( it.second.gl + it.second.cpu, it.first ) );
+	std::sort( v.rbegin(), v.rend() );
+	for ( auto &it : v )
+	{
+		const Sum &s2 = by[it.second];
+		fprintf( f, "TEX %8lld KB GL %8lld KB CPU %5d  %s\n", s2.gl / 1024, s2.cpu / 1024, s2.n, it.second.c_str() );
+	}
+	fclose( f );
+}
+#endif
+
 CGLMTex::CGLMTex( GLMContext *ctx, GLMTexLayout *layout, uint levels, const char *debugLabel )
 {
 #if GLMDEBUG
@@ -751,6 +814,7 @@ CGLMTex::CGLMTex( GLMContext *ctx, GLMTexLayout *layout, uint levels, const char
 	}
 
 	m_maxActiveMip = -1;	//index of highest mip that has been written - increase as each mip arrives
+	m_webosASTC = 0;
 	m_minActiveMip = 999;	//index of lowest mip that has been written - lower it as each mip arrives
 	
 	// note context owner
@@ -789,6 +853,11 @@ CGLMTex::CGLMTex( GLMContext *ctx, GLMTexLayout *layout, uint levels, const char
 	
 	// clone the debug label if there is one.
 	m_debugLabel = debugLabel ? strdup(debugLabel) : NULL;
+#ifdef PLATFORM_WEBOS
+	// Keep this call here: moving it changes the heap layout, which has changed how glass refraction renders (a latent
+	// uninitialised-memory or ordering bug, not yet found). The dump only reads fields that are set by now.
+	WebOS_TexLive( this, true );
+#endif
 
 	// if tex is MSAA renderable, make an RBO, else zero the RBO name and dirty bit
 	if (layout->m_key.m_texFlags & kGLMTexMultisampled)
@@ -1036,6 +1105,9 @@ CGLMTex::~CGLMTex( )
 		m_texName = 0;
 	}
 		
+#ifdef PLATFORM_WEBOS
+	WebOS_TexLive( this, false );
+#endif
 	// release our usage of the layout
 	m_ctx->m_texLayoutTable->DelLayoutRef( m_layout );
 	m_layout = NULL;
@@ -3459,6 +3531,294 @@ GLvoid *uncompressDXTc(GLsizei width, GLsizei height, GLenum format, GLsizei ima
     return pixels;
 }
 
+#ifdef PLATFORM_WEBOS
+// ------------------------------------------------------------------------------------------------------------
+// ASTC texture pack. Mali has no S3TC, so without the pack DXT mips are expanded to RGB8/RGBA8 (4-8x the memory).
+// The pack (<game data>/astc/textures.wastc, made by webos/astcpack.py) holds every DXT mip of the game content
+// re-encoded to ASTC 4x4. A mip is found by the checksums of its DXT bytes, so file names, picmip and load order do
+// not matter. A texture is ASTC or expanded DXT as a whole (GL needs one format for all mips): the first mip
+// written decides. WEBOS_NO_ASTC=1 turns the pack off.
+// ------------------------------------------------------------------------------------------------------------
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+#pragma pack( push, 1 )
+struct WebOSASTCEntry_t
+{
+	uint32_t crc, adler;
+	uint16_t w, h;
+	uint8_t dxt, pad[3];
+	uint64_t offset;
+	uint32_t size, pad2;
+};
+#pragma pack( pop )
+
+static WebOSASTCEntry_t *s_pASTCIndex = NULL;
+static uint32_t s_nASTCEntries = 0;
+static int s_nASTCFd = -1;
+static int s_nASTCHits = 0, s_nASTCMisses = 0, s_nASTCFlat = 0;
+static long long s_nASTCBytes = 0, s_nASTCRawBytes = 0;
+
+// whole-token match in GL_EXTENSIONS
+static bool WebOS_HasGLExtension( const char *pName )
+{
+	const char *pExt = (const char *)gGL->glGetString( GL_EXTENSIONS );
+	const size_t nLen = strlen( pName );
+	for ( const char *p = pExt; p && ( p = strstr( p, pName ) ) != NULL; p += nLen )
+	{
+		if ( ( p == pExt || p[-1] == ' ' ) && ( p[nLen] == ' ' || p[nLen] == 0 ) )
+			return true;
+	}
+	return false;
+}
+
+static void WebOS_ASTCInit()
+{
+	static bool s_bInit = false;
+	if ( s_bInit )
+		return;
+	s_bInit = true;
+	const char *pBase = getenv( "VALVE_GAME_PATH" );
+	if ( !pBase || getenv( "WEBOS_NO_ASTC" ) )
+	{
+		printf( "WEBOS astc: disabled\n" );
+		return;
+	}
+	if ( !WebOS_HasGLExtension( "GL_KHR_texture_compression_astc_ldr" ) && !WebOS_HasGLExtension( "GL_OES_texture_compression_astc" ) )
+	{
+		printf( "WEBOS astc: disabled, the GL driver has no ASTC\n" );
+		return;
+	}
+	char path[512];
+	snprintf( path, sizeof( path ), "%s/astc/textures.wastc", pBase );
+	int fd = open( path, O_RDONLY | O_LARGEFILE );
+	if ( fd < 0 )
+	{
+		snprintf( path, sizeof( path ), "%s/../astc/textures.wastc", pBase );
+		fd = open( path, O_RDONLY | O_LARGEFILE );
+	}
+	if ( fd < 0 )
+	{
+		printf( "WEBOS astc: no pack (%s)\n", path );
+		return;
+	}
+	char head[16];
+	uint32_t n = 0;
+	if ( pread64( fd, head, 16, 0 ) == 16 && !memcmp( head, "WASTC1", 6 ) )
+		memcpy( &n, head + 8, 4 );
+	if ( n == 0 || n > 4000000 )
+	{
+		printf( "WEBOS astc: bad pack header\n" );
+		close( fd );
+		return;
+	}
+	size_t bytes = (size_t)n * sizeof( WebOSASTCEntry_t );
+	WebOSASTCEntry_t *p = (WebOSASTCEntry_t *)malloc( bytes );
+	size_t got = 0;
+	while ( p && got < bytes )
+	{
+		ssize_t r = pread64( fd, (char *)p + got, bytes - got, 16 + (off64_t)got );
+		if ( r <= 0 )
+			break;
+		got += (size_t)r;
+	}
+	if ( !p || got != bytes )
+	{
+		printf( "WEBOS astc: cannot read the pack index\n" );
+		free( p );
+		close( fd );
+		return;
+	}
+	s_pASTCIndex = p;
+	s_nASTCEntries = n;
+	s_nASTCFd = fd;
+	printf( "WEBOS astc: %s, %u mips\n", path, n );
+}
+
+static uint32_t WebOS_CRC32( const unsigned char *p, size_t n )
+{
+	static uint32_t s_table[8][256];
+	if ( !s_table[0][1] )
+	{
+		for ( uint32_t i = 0; i < 256; i++ )
+		{
+			uint32_t c = i;
+			for ( int k = 0; k < 8; k++ )
+				c = ( c & 1 ) ? ( 0xEDB88320u ^ ( c >> 1 ) ) : ( c >> 1 );
+			s_table[0][i] = c;
+		}
+		for ( uint32_t i = 0; i < 256; i++ )
+			for ( int t = 1; t < 8; t++ )
+				s_table[t][i] = ( s_table[t - 1][i] >> 8 ) ^ s_table[0][s_table[t - 1][i] & 0xFF];
+	}
+	uint32_t c = 0xFFFFFFFFu;
+	while ( n >= 8 )
+	{
+		uint32_t a, b;
+		memcpy( &a, p, 4 );
+		memcpy( &b, p + 4, 4 );
+		a ^= c;
+		c = s_table[7][a & 0xFF] ^ s_table[6][( a >> 8 ) & 0xFF] ^ s_table[5][( a >> 16 ) & 0xFF] ^ s_table[4][a >> 24]
+			^ s_table[3][b & 0xFF] ^ s_table[2][( b >> 8 ) & 0xFF] ^ s_table[1][( b >> 16 ) & 0xFF] ^ s_table[0][b >> 24];
+		p += 8;
+		n -= 8;
+	}
+	while ( n-- )
+		c = s_table[0][( c ^ *p++ ) & 0xFF] ^ ( c >> 8 );
+	return c ^ 0xFFFFFFFFu;
+}
+
+static uint32_t WebOS_Adler32( const unsigned char *p, size_t n )
+{
+	uint32_t a = 1, b = 0;
+	while ( n )
+	{
+		size_t k = n < 5552 ? n : 5552;
+		n -= k;
+		while ( k-- )
+		{
+			a += *p++;
+			b += a;
+		}
+		a %= 65521;
+		b %= 65521;
+	}
+	return ( b << 16 ) | a;
+}
+
+static const WebOSASTCEntry_t *WebOS_ASTCFind( uint32_t crc, uint32_t adler, int w, int h, int dxt )
+{
+	uint32_t lo = 0, hi = s_nASTCEntries;
+	while ( lo < hi )
+	{
+		uint32_t mid = ( lo + hi ) / 2;
+		const WebOSASTCEntry_t &e = s_pASTCIndex[mid];
+		int cmp = ( e.crc != crc ) ? ( e.crc < crc ? -1 : 1 ) : ( e.adler != adler ) ? ( e.adler < adler ? -1 : 1 )
+			: ( e.w != w ) ? ( e.w < w ? -1 : 1 ) : ( e.h != h ) ? ( e.h < h ? -1 : 1 ) : ( e.dxt != dxt ) ? ( e.dxt < dxt ? -1 : 1 ) : 0;
+		if ( cmp == 0 )
+			return &e;
+		if ( cmp < 0 )
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+// Upload one DXT mip from the pack. Returns false when the caller must expand the DXT data instead.
+static bool WebOS_ASTCUpload( unsigned char &state, const char *pLabel, GLenum target, int mip, GLenum dxtFormat, int w, int h, int dxtBytes, const void *pDXT )
+{
+	WebOS_ASTCInit();
+	if ( !s_pASTCIndex || !pDXT || state == 2 || w < 1 || h < 1 )
+		return false;
+	int dxt = 5;
+	switch ( dxtFormat )
+	{
+		case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
+		case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT:
+			dxt = 1;
+			break;
+		case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
+		case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
+			dxt = 3;
+			break;
+		case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+		case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT:
+			dxt = 5;
+			break;
+		default:
+			return false;		// DXT1 with alpha is not produced by this engine
+	}
+	const int bw = ( w + 3 ) / 4, bh = ( h + 3 ) / 4;
+	const int astcBytes = bw * bh * 16;
+	const GLenum astcFormat = isDXTcSRGB( dxtFormat ) ? 0x93D0 /* GL_COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR */ : 0x93B0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */;
+	const WebOSASTCEntry_t *e = NULL;
+	if ( dxtBytes == bw * bh * ( dxt == 1 ? 8 : 16 ) )
+		e = WebOS_ASTCFind( WebOS_CRC32( (const unsigned char *)pDXT, dxtBytes ), WebOS_Adler32( (const unsigned char *)pDXT, dxtBytes ), w, h, dxt );
+	unsigned char *pBlocks = (unsigned char *)malloc( astcBytes );
+	if ( !pBlocks )
+		return false;
+	bool bHave = false;
+	if ( e && (int)e->size == astcBytes )
+	{
+		int got = 0;
+		while ( got < astcBytes )
+		{
+			ssize_t r = pread64( s_nASTCFd, pBlocks + got, astcBytes - got, (off64_t)e->offset + got );
+			if ( r <= 0 )
+				break;
+			got += (int)r;
+		}
+		bHave = ( got == astcBytes );
+	}
+	if ( !bHave )
+	{
+		if ( state != 1 )
+		{
+			// first mip of this texture and it is not in the pack: the whole texture stays expanded DXT
+			state = 2;
+			s_nASTCMisses++;
+			free( pBlocks );
+			return false;
+		}
+		// Earlier mips of this texture came from the pack, so this one has to be ASTC as well. Store the
+		// average colour of each 4x4 block (an ASTC "void extent" block). Should not happen with a full pack.
+		int simple = 0, complex = 0;
+		const int nPixel = ( dxt == 1 ) ? 3 : 4;
+		unsigned char *pPixels = (unsigned char *)uncompressDXTc( bw * 4, bh * 4, dxtFormat, dxtBytes, 0, &simple, &complex, pDXT );
+		if ( !pPixels )
+		{
+			free( pBlocks );
+			return false;
+		}
+		for ( int by = 0; by < bh; by++ )
+		{
+			for ( int bx = 0; bx < bw; bx++ )
+			{
+				unsigned int sum[4] = { 0, 0, 0, 0 }, n = 0;
+				for ( int y = by * 4; y < by * 4 + 4 && y < h; y++ )
+				{
+					for ( int x = bx * 4; x < bx * 4 + 4 && x < w; x++ )
+					{
+						const unsigned char *px = pPixels + ( y * bw * 4 + x ) * nPixel;
+						sum[0] += px[0]; sum[1] += px[1]; sum[2] += px[2]; sum[3] += ( nPixel == 4 ) ? px[3] : 255;
+						n++;
+					}
+				}
+				unsigned char *b = pBlocks + ( by * bw + bx ) * 16;
+				b[0] = 0xFC; b[1] = 0xFD;
+				memset( b + 2, 0xFF, 6 );
+				for ( int c = 0; c < 4; c++ )
+				{
+					unsigned int v = n ? ( sum[c] + n / 2 ) / n : 0;
+					b[8 + c * 2] = (unsigned char)v;
+					b[9 + c * 2] = (unsigned char)v;
+				}
+			}
+		}
+		if ( pPixels != pDXT )
+			free( pPixels );
+		s_nASTCFlat++;
+		if ( s_nASTCFlat <= 40 )
+			printf( "WEBOS astc: mip %d (%dx%d) of '%s' is not in the pack, stored as flat blocks\n", mip, w, h, pLabel ? pLabel : "?" );
+	}
+	else
+	{
+		s_nASTCHits++;
+	}
+	state = 1;
+	s_nASTCBytes += astcBytes;
+	s_nASTCRawBytes += (long long)w * h * ( dxt == 1 ? 3 : 4 );
+	gGL->glCompressedTexImage2D( target, mip, astcFormat, w, h, 0, astcBytes, pBlocks );
+	free( pBlocks );
+	if ( ( ( s_nASTCHits + s_nASTCMisses ) & 1023 ) == 0 )
+		printf( "WEBOS astc: %d mips from the pack (%.0f MB instead of %.0f MB), %d textures not in the pack, %d flat mips\n",
+			s_nASTCHits, s_nASTCBytes / 1048576.0, s_nASTCRawBytes / 1048576.0, s_nASTCMisses, s_nASTCFlat );
+	return true;
+}
+#endif
+
 void CompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
                             GLsizei width, GLsizei height, GLint border,
                             GLsizei imageSize, const GLvoid *data) 
@@ -3502,6 +3862,76 @@ void CompressedTexImage2D(GLenum target, GLint level, GLenum internalformat,
 
 // TexSubImage should work properly on every driver stack and GPU--enabling by default.
 ConVar	gl_enabletexsubimage( "gl_enabletexsubimage", "1" );
+
+#ifdef PLATFORM_WEBOS
+// GLES without GL_EXT_texture_norm16 (e.g. Mali-G51) can't take D3DFMT_A16B16G16R16 (HDR lightmaps).
+// Upload it as RGBA16F from a temporary copy of just the written rect, leaving the backing store
+// untouched so partial and repeated updates stay correct (convert_texture narrows it in place).
+static inline uint16_t UNorm16ToHalf( uint16_t v )
+{
+	if ( v == 0 )
+		return 0;
+	union { float f; uint32_t u; } c;
+	c.f = (float)v * ( 1.0f / 65535.0f );
+	int e = (int)( ( c.u >> 23 ) & 0xFF ) - 127 + 15;
+	uint32_t m = c.u & 0x7FFFFF;
+	if ( e <= 0 )
+	{
+		if ( e < -10 )
+			return 0;
+		m = ( m | 0x800000 ) >> ( 1 - e );
+		return (uint16_t)( ( m + 0x1000 ) >> 13 );
+	}
+	return (uint16_t)( ( ( e << 10 ) | ( m >> 13 ) ) + ( ( m >> 12 ) & 1 ) );
+}
+
+static bool WriteRGBA16AsHalf( GLenum target, int face, int mip, int sliceX, int sliceY, GLMRegion box, bool subImage, const void *sliceAddress )
+{
+	if ( target == GL_TEXTURE_CUBE_MAP )
+		target = GL_TEXTURE_CUBE_MAP_POSITIVE_X + face;
+	else if ( target != GL_TEXTURE_2D )
+		return false;
+
+	if ( !subImage )
+	{
+		box.xmin = box.ymin = 0;
+		box.xmax = sliceX;
+		box.ymax = sliceY;
+	}
+
+	int w = box.xmax - box.xmin;
+	int h = box.ymax - box.ymin;
+	uint16_t *tmp = NULL;
+	if ( sliceAddress && w > 0 && h > 0 )
+	{
+		tmp = (uint16_t *)malloc( (size_t)w * h * 4 * sizeof( uint16_t ) );
+		if ( !tmp )
+			return true;	// out of memory: drop this update
+		uint16_t *dst = tmp;
+		for ( int y = box.ymin; y < box.ymax; y++ )
+		{
+			const uint16_t *src = (const uint16_t *)sliceAddress + ( (size_t)y * sliceX + box.xmin ) * 4;
+			for ( int i = 0; i < w * 4; i++ )
+				*dst++ = UNorm16ToHalf( src[i] );
+		}
+	}
+
+	gGL->glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
+	gGL->glPixelStorei( GL_UNPACK_SKIP_PIXELS, 0 );
+	gGL->glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
+
+	if ( subImage )
+	{
+		if ( tmp )
+			gGL->glTexSubImage2D( target, mip, box.xmin, box.ymin, w, h, GL_RGBA, GL_HALF_FLOAT, tmp );
+	}
+	else
+		gGL->glTexImage2D( target, mip, GL_RGBA16F, sliceX, sliceY, 0, GL_RGBA, GL_HALF_FLOAT, tmp );
+
+	free( tmp );
+	return true;
+}
+#endif
 
 void CGLMTex::WriteTexels( GLMTexLockDesc *desc, bool writeWholeSlice, bool noDataWrite )
 {
@@ -3648,6 +4078,20 @@ void CGLMTex::WriteTexels( GLMTexLockDesc *desc, bool writeWholeSlice, bool noDa
 	// If this extension isn't supported, we just end up with two copies of the texture, one in the GL and one in app memory.
 	//  So it's safe to just go on as if this extension existed and hold the possibly-unnecessary extra RAM.
 
+	bool bWrote16 = false;
+#ifdef PLATFORM_WEBOS
+	if ( !noDataWrite )
+		WebOS_HitchAdd( WEBOS_HITCH_TEXUP_KB, slice->m_storageSize >> 10 );
+	if ( format->m_d3dFormat == D3DFMT_A16B16G16R16 && !gGL->m_bHave_GL_EXT_texture_norm16 && !m_mapped )
+	{
+		bWrote16 = WriteRGBA16AsHalf( target, desc->m_req.m_face, desc->m_req.m_mip, slice->m_xSize, slice->m_ySize,
+			writeBox, mayUseSubImage, noDataWrite ? NULL : sliceAddress );
+		if ( bWrote16 )
+			m_sliceFlags[ desc->m_sliceIndex ] |= kSliceValid;
+	}
+#endif
+
+	if ( !bWrote16 )
 	switch( target )
 	{
 		case GL_TEXTURE_CUBE_MAP:
@@ -3665,6 +4109,12 @@ void CGLMTex::WriteTexels( GLMTexLockDesc *desc, bool writeWholeSlice, bool noDa
 				if( gGL->m_bHave_GL_EXT_texture_compression_dxt1 )
 					gGL->glCompressedTexImage2D( target, desc->m_req.m_mip, intformat, slice->m_xSize, slice->m_ySize, 0, slice->m_storageSize, sliceAddress );
 				else
+#ifdef PLATFORM_WEBOS
+				if ( !noDataWrite && WebOS_ASTCUpload( m_webosASTC, m_debugLabel, target, desc->m_req.m_mip, intformat, slice->m_xSize, slice->m_ySize, slice->m_storageSize, sliceAddress ) )
+				{
+				}
+				else
+#endif
 					CompressedTexImage2D( target, desc->m_req.m_mip, intformat, slice->m_xSize, slice->m_ySize, 0, slice->m_storageSize, sliceAddress );
 			}
 			else
@@ -3675,6 +4125,31 @@ void CGLMTex::WriteTexels( GLMTexLockDesc *desc, bool writeWholeSlice, bool noDa
 
 					if( !m_mapped )
 					{
+#ifdef PLATFORM_WEBOS
+						// Upload the dirty rect from a tightly packed copy instead of relying on
+						// GL_UNPACK_ROW_LENGTH / SKIP_PIXELS / SKIP_ROWS.
+						{
+							const int nBpp = format->m_bytesPerSquareChunk;
+							const int nW = writeBox.xmax - writeBox.xmin;
+							const int nH = writeBox.ymax - writeBox.ymin;
+							convert_texture(intformat, 0, 0, glDataFormat, glDataType, NULL);
+							if ( nW > 0 && nH > 0 )
+							{
+								unsigned char *pTmp = (unsigned char *)malloc( (size_t)nW * nH * nBpp );
+								for ( int y = 0; y < nH && pTmp; y++ )
+									memcpy( pTmp + (size_t)y * nW * nBpp,
+										(unsigned char *)sliceAddress + ( (size_t)( writeBox.ymin + y ) * slice->m_xSize + writeBox.xmin ) * nBpp,
+										(size_t)nW * nBpp );
+								if ( pTmp )
+								{
+									gGL->glPixelStorei( GL_UNPACK_ALIGNMENT, 1 );
+									gGL->glTexSubImage2D( target, desc->m_req.m_mip, writeBox.xmin, writeBox.ymin, nW, nH, glDataFormat, glDataType, pTmp );
+									gGL->glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+									free( pTmp );
+								}
+							}
+						}
+#else
 						gGL->glPixelStorei( GL_UNPACK_ROW_LENGTH, slice->m_xSize );			// in pixels
 						gGL->glPixelStorei( GL_UNPACK_SKIP_PIXELS, writeBox.xmin );		// in pixels
 						gGL->glPixelStorei( GL_UNPACK_SKIP_ROWS, writeBox.ymin );		// in pixels
@@ -3695,6 +4170,7 @@ void CGLMTex::WriteTexels( GLMTexLockDesc *desc, bool writeWholeSlice, bool noDa
 						gGL->glPixelStorei( GL_UNPACK_ROW_LENGTH, 0 );
 						gGL->glPixelStorei( GL_UNPACK_SKIP_PIXELS, 0 );
 						gGL->glPixelStorei( GL_UNPACK_SKIP_ROWS, 0 );
+#endif
 					}
 					else
 					{
@@ -4080,6 +4556,15 @@ void CGLMTex::Unlock( GLMTexLockParams *params )
 		// because it reuploads the whole thing each slice; we only use 3D textures
 		// for the 32x32x32 colorpsace conversion lookups and debugging the problem
 		// would not save any more memory.
+#ifdef PLATFORM_WEBOS
+		// Lightmap pages are locked as a whole and only the changed surfaces are rewritten; GLES cannot read the old
+		// texels back, so the copy has to stay or every later update blanks the rest of the page. Pages are
+		// recognised by the HDR page format (RGBA16) or by name (8-bit pages with mat_hdr_level 0).
+		if ( m_layout->m_format->m_d3dFormat == D3DFMT_A16B16G16R16 || ( m_debugLabel && !strncmp( m_debugLabel, "[lightmap", 9 ) ) )
+		{
+		}
+		else
+#endif
 		if ( !m_texClientStorage && ( m_texGLTarget == GL_TEXTURE_2D ) && m_backing )
 		{
 			free(m_backing);

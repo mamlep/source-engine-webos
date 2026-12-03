@@ -2018,6 +2018,7 @@ void Physics_SimulateEntity( CBaseEntity *pEntity )
 //-----------------------------------------------------------------------------
 void Physics_RunThinkFunctions( bool simulating )
 {
+	WEBOS_PHASE( "sv RunThinkFunctions" );
 	VPROF( "Physics_RunThinkFunctions");
 
 	g_bTestMoveTypeStepSimulation = sv_teststepsimulation.GetBool();

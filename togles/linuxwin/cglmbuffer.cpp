@@ -472,7 +472,11 @@ CGLMBuffer::CGLMBuffer( GLMContext *pCtx, EGLMBufferType type, uint size, uint o
 	m_bPseudo = true;
 #endif
 
+#ifdef PLATFORM_WEBOS
+	if( strcmp(gGL->m_pGLDriverStrings[cGLVendorString], "ARM") == 0 && !getenv( "GL_NO_PSEUDOBUFS" ) )
+#else
 	if( strcmp(gGL->m_pGLDriverStrings[cGLVendorString], "ARM") == 0 )
+#endif
 		g_bUsePseudoBufs = true; // works faster with Mali gpu
 
 #if GL_ENABLE_INDEX_VERIFICATION

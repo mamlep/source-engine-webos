@@ -363,8 +363,28 @@ next_cache_check:;
 //			origins[][3] - array of origins to merge together
 //			forcenovis - if set to true, ignore all origins and just mark everything as visible ( SLOW rendering!!! )
 //-----------------------------------------------------------------------------
+// Everything the node/leaf "visible this pass" marks depend on: the sorted view clusters and the no-vis switches.
+// Two passes with the same signature have marked exactly the same nodes and leaves.
+static bool s_bLastVisForceNoVis = false;
+unsigned int Map_VisSignature()
+{
+	unsigned int h = 2166136261u;
+	#define VISSIG_MIX( v ) h = ( h ^ (unsigned int)( v ) ) * 16777619u
+	VISSIG_MIX( vis.nClusters );
+	for ( int i = 0; i < vis.nClusters; i++ )
+		VISSIG_MIX( vis.rgVisClusters[i].viewcluster );
+	VISSIG_MIX( s_bLastVisForceNoVis ? 1 : 0 );
+#ifdef USE_CONVARS
+	VISSIG_MIX( r_novis.GetInt() );
+	VISSIG_MIX( r_lockpvs.GetInt() );
+#endif
+	#undef VISSIG_MIX
+	return h;
+}
+
 void Map_VisSetup( model_t *worldmodel, int visorigincount, const Vector origins[], bool forcenovis /*=false*/, unsigned int &returnFlags )
 {
+	s_bLastVisForceNoVis = forcenovis;
 	assert( visorigincount <= MAX_VIS_LEAVES );
 
 	// Don't crash if the client .dll tries to do something weird/dumb

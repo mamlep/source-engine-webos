@@ -1463,6 +1463,238 @@ CX360SmallBlockPool *CX360SmallBlockHeap::FindPool( void *p )
 // Release versions
 //-----------------------------------------------------------------------------
 
+
+
+#if defined( PLATFORM_WEBOS ) && defined( __arm__ )
+//-----------------------------------------------------------------------------
+// webOS memory profiler (diagnostic, off unless /tmp/memprof.on exists at the first allocation, which happens
+// single-threaded). Every allocation of at least WEBOS_MP_MIN bytes is recorded with its call stack (ARM EHABI
+// unwind, 8 frames); live bytes are kept per stack. Smaller blocks are only summed (malloc_usable_size).
+// WebOS_MemProfDump() writes the top stacks, as raw addresses, plus the executable mappings to a file
+// (engine/host.cpp calls it when /tmp/memprof appears). Only allocations through this allocator are seen. The
+// tables are mmap'd once (32-bit pointers assumed); the profiler itself never calls CStdMemAlloc.
+//-----------------------------------------------------------------------------
+#include <unwind.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <stdio.h>
+enum { WEBOS_MP_MIN = 512, WEBOS_MP_DEPTH = 8, WEBOS_MP_SITES = 1 << 14, WEBOS_MP_PTRS = 1 << 21 };
+struct WebOSMPSite { unsigned int pc[WEBOS_MP_DEPTH]; long long nLive; int nLiveBlocks; int nAllocs; };
+struct WebOSMPPtr { unsigned int p; unsigned int nSize; unsigned int nSite; };
+static int s_nWebOSMP = -1;			// -1 not decided, 0 off, 1 on
+static WebOSMPSite *s_pWebOSMPSites;
+static WebOSMPPtr *s_pWebOSMPPtrs;
+static long long s_nWebOSMPSmall, s_nWebOSMPSmallPeak, s_nWebOSMPBig;
+static int s_nWebOSMPSitesUsed, s_nWebOSMPDropped;
+static pthread_mutex_t s_WebOSMPLock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int s_nWebOSMPIn;
+struct WebOSMPWalk { unsigned int *pc; int n, skip; };
+static _Unwind_Reason_Code WebOS_MPFrame( struct _Unwind_Context *ctx, void *arg )
+{
+	WebOSMPWalk *w = (WebOSMPWalk *)arg;
+	if ( w->skip > 0 ) { w->skip--; return _URC_NO_REASON; }
+	w->pc[w->n++] = (unsigned int)_Unwind_GetIP( ctx );
+	return w->n >= WEBOS_MP_DEPTH ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+static bool WebOS_MPOn()
+{
+	if ( s_nWebOSMP < 0 )
+	{
+		s_nWebOSMP = 0;
+		if ( access( "/tmp/memprof.on", F_OK ) == 0 )
+		{
+			void *a = mmap( NULL, sizeof( WebOSMPSite ) * WEBOS_MP_SITES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+			void *b = mmap( NULL, sizeof( WebOSMPPtr ) * WEBOS_MP_PTRS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+			if ( a != MAP_FAILED && b != MAP_FAILED )
+			{
+				s_pWebOSMPSites = (WebOSMPSite *)a;
+				s_pWebOSMPPtrs = (WebOSMPPtr *)b;
+				s_nWebOSMP = 1;
+			}
+		}
+	}
+	return s_nWebOSMP > 0;
+}
+static inline unsigned int WebOS_MPHash( unsigned int p ) { return ( ( p >> 3 ) * 2654435761u ) & ( WEBOS_MP_PTRS - 1 ); }
+static void WebOS_MPAlloc( void *pMem, size_t nSize )
+{
+	if ( !pMem || !WebOS_MPOn() || s_nWebOSMPIn )
+		return;
+	s_nWebOSMPIn = 1;
+	if ( nSize < WEBOS_MP_MIN )
+	{
+		const long long n = (long long)malloc_usable_size( pMem );
+		pthread_mutex_lock( &s_WebOSMPLock );
+		s_nWebOSMPSmall += n;
+		if ( s_nWebOSMPSmall > s_nWebOSMPSmallPeak ) s_nWebOSMPSmallPeak = s_nWebOSMPSmall;
+		pthread_mutex_unlock( &s_WebOSMPLock );
+		s_nWebOSMPIn = 0;
+		return;
+	}
+	unsigned int pc[WEBOS_MP_DEPTH] = { 0 };
+	WebOSMPWalk w = { pc, 0, 2 };	// skip this function and CStdMemAlloc
+	_Unwind_Backtrace( WebOS_MPFrame, &w );
+	unsigned int h = 2166136261u;
+	for ( int i = 0; i < WEBOS_MP_DEPTH; i++ ) h = ( h ^ pc[i] ) * 16777619u;
+	pthread_mutex_lock( &s_WebOSMPLock );
+	unsigned int si = h & ( WEBOS_MP_SITES - 1 );
+	for ( int probe = 0; ; probe++, si = ( si + 1 ) & ( WEBOS_MP_SITES - 1 ) )
+	{
+		WebOSMPSite &st = s_pWebOSMPSites[si];
+		if ( probe >= WEBOS_MP_SITES ) { si = 0; break; }	// full: everything left goes to site 0
+		if ( st.nAllocs == 0 ) { memcpy( st.pc, pc, sizeof( pc ) ); s_nWebOSMPSitesUsed++; break; }
+		if ( !memcmp( st.pc, pc, sizeof( pc ) ) ) break;
+	}
+	WebOSMPSite &st = s_pWebOSMPSites[si];
+	st.nAllocs++;
+	unsigned int pi = WebOS_MPHash( (unsigned int)pMem );
+	int probe = 0;
+	while ( s_pWebOSMPPtrs[pi].p && probe < 64 ) { pi = ( pi + 1 ) & ( WEBOS_MP_PTRS - 1 ); probe++; }
+	if ( probe < 64 )
+	{
+		s_pWebOSMPPtrs[pi].p = (unsigned int)pMem;
+		s_pWebOSMPPtrs[pi].nSize = (unsigned int)nSize;
+		s_pWebOSMPPtrs[pi].nSite = si;
+		st.nLive += nSize;
+		st.nLiveBlocks++;
+		s_nWebOSMPBig += nSize;
+	}
+	else
+		s_nWebOSMPDropped++;
+	pthread_mutex_unlock( &s_WebOSMPLock );
+	s_nWebOSMPIn = 0;
+}
+static void WebOS_MPFree( void *pMem )
+{
+	if ( !pMem || s_nWebOSMP <= 0 )
+		return;
+	pthread_mutex_lock( &s_WebOSMPLock );
+	unsigned int pi = WebOS_MPHash( (unsigned int)pMem );
+	int probe = 0;
+	while ( s_pWebOSMPPtrs[pi].p != (unsigned int)pMem && probe < 64 ) { pi = ( pi + 1 ) & ( WEBOS_MP_PTRS - 1 ); probe++; }
+	if ( probe < 64 )
+	{
+		WebOSMPPtr &e = s_pWebOSMPPtrs[pi];
+		WebOSMPSite &st = s_pWebOSMPSites[e.nSite];
+		st.nLive -= e.nSize;
+		st.nLiveBlocks--;
+		s_nWebOSMPBig -= e.nSize;
+		e.p = 0;
+		// backward-shift deletion keeps the linear probe chains intact
+		unsigned int hole = pi, j = pi;
+		for ( int k = 0; k < 64; k++ )
+		{
+			j = ( j + 1 ) & ( WEBOS_MP_PTRS - 1 );
+			if ( !s_pWebOSMPPtrs[j].p ) break;
+			const unsigned int home = WebOS_MPHash( s_pWebOSMPPtrs[j].p );
+			if ( ( ( j - home ) & ( WEBOS_MP_PTRS - 1 ) ) >= ( ( j - hole ) & ( WEBOS_MP_PTRS - 1 ) ) )
+			{
+				s_pWebOSMPPtrs[hole] = s_pWebOSMPPtrs[j];
+				s_pWebOSMPPtrs[j].p = 0;
+				hole = j;
+			}
+		}
+	}
+	else
+		s_nWebOSMPSmall -= (long long)malloc_usable_size( pMem );
+	pthread_mutex_unlock( &s_WebOSMPLock );
+}
+extern "C" DLL_EXPORT int WebOS_MemProfDump( const char *pPath )
+{
+	if ( s_nWebOSMP <= 0 )
+		return 0;
+	FILE *f = fopen( pPath, "w" );
+	if ( !f )
+		return 0;
+	s_nWebOSMPIn = 1;	// nothing this thread allocates through CStdMemAlloc while dumping is recorded
+	pthread_mutex_lock( &s_WebOSMPLock );
+	// resident and swapped bytes per stack: each block's pages looked up in /proc/self/pagemap (bit 63 present,
+	// bit 62 swapped). Blocks share pages at their ends; a page is counted for every block that touches it.
+	static unsigned int s_Res[WEBOS_MP_SITES], s_Swp[WEBOS_MP_SITES];
+	memset( s_Res, 0, sizeof( s_Res ) );
+	memset( s_Swp, 0, sizeof( s_Swp ) );
+	long long nResAll = 0, nSwpAll = 0;
+	const int fdPM = open( "/proc/self/pagemap", O_RDONLY );
+	if ( fdPM >= 0 )
+	{
+		for ( unsigned int i = 0; i < WEBOS_MP_PTRS; i++ )
+		{
+			const WebOSMPPtr &e = s_pWebOSMPPtrs[i];
+			if ( !e.p || e.nSize < 4096 )
+				continue;
+			const unsigned int first = e.p >> 12, last = ( e.p + e.nSize - 1 ) >> 12;
+			for ( unsigned int pg = first; pg <= last; pg += 64 )
+			{
+				unsigned long long ent[64];
+				const unsigned int n = ( last - pg + 1 ) < 64 ? ( last - pg + 1 ) : 64;
+				if ( pread( fdPM, ent, n * 8, (off_t)pg * 8 ) != (ssize_t)( n * 8 ) )
+					break;
+				for ( unsigned int k = 0; k < n; k++ )
+				{
+					if ( ent[k] >> 63 ) { s_Res[e.nSite] += 4; nResAll += 4; }
+					else if ( ( ent[k] >> 62 ) & 1 ) { s_Swp[e.nSite] += 4; nSwpAll += 4; }
+				}
+			}
+		}
+		close( fdPM );
+	}
+	// the C library's own totals (covers allocations that bypass this allocator, e.g. the GL driver's)
+	long long nArena = -1, nArenaUsed = -1, nMmapped = -1;
+	{
+		struct MI2 { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
+		typedef MI2 ( *PFN )();
+		PFN pfn = (PFN)dlsym( RTLD_DEFAULT, "mallinfo2" );
+		if ( pfn )
+		{
+			const MI2 mi = pfn();
+			nArena = mi.arena; nArenaUsed = mi.uordblks; nMmapped = mi.hblkhd;
+		}
+	}
+	fprintf( f, "MEMPROF tracked %lld KB (blocks >= %d bytes), small %lld KB (peak %lld KB), %d stacks, %d untracked\n",
+		s_nWebOSMPBig / 1024, (int)WEBOS_MP_MIN, s_nWebOSMPSmall / 1024, s_nWebOSMPSmallPeak / 1024, s_nWebOSMPSitesUsed, s_nWebOSMPDropped );
+	fprintf( f, "MEMPROF resident %lld KB, swapped %lld KB (of the tracked blocks >= 4 KB); libc: heap %lld KB (in use %lld KB), mmapped blocks %lld KB\n",
+		nResAll, nSwpAll, nArena / 1024, nArenaUsed / 1024, nMmapped / 1024 );
+	// top 400 stacks by live bytes (selection by repeated max: few hundred passes over 16k entries, fine for a dump)
+	static unsigned char s_Done[WEBOS_MP_SITES];
+	memset( s_Done, 0, sizeof( s_Done ) );
+	for ( int n = 0; n < 400; n++ )
+	{
+		int best = -1;
+		for ( int i = 0; i < WEBOS_MP_SITES; i++ )
+			if ( !s_Done[i] && s_pWebOSMPSites[i].nLive > 0 && ( best < 0 || s_pWebOSMPSites[i].nLive > s_pWebOSMPSites[best].nLive ) )
+				best = i;
+		if ( best < 0 || s_pWebOSMPSites[best].nLive < 64 * 1024 )
+			break;
+		s_Done[best] = 1;
+		const WebOSMPSite &st = s_pWebOSMPSites[best];
+		fprintf( f, "SITE %lld %d %d %u %u", st.nLive, st.nLiveBlocks, st.nAllocs, s_Res[best], s_Swp[best] );
+		for ( int i = 0; i < WEBOS_MP_DEPTH; i++ ) fprintf( f, " %x", st.pc[i] );
+		fprintf( f, "\n" );
+	}
+	pthread_mutex_unlock( &s_WebOSMPLock );
+	FILE *m = fopen( "/proc/self/maps", "r" );
+	if ( m )
+	{
+		char ln[512];
+		while ( fgets( ln, sizeof( ln ), m ) )
+			if ( strstr( ln, " r-x" ) )
+				fprintf( f, "MAP %s", ln );
+		fclose( m );
+	}
+	fclose( f );
+	s_nWebOSMPIn = 0;
+	return 1;
+}
+#define WEBOS_MP_ALLOC( p, n ) WebOS_MPAlloc( p, n )
+#define WEBOS_MP_FREE( p ) WebOS_MPFree( p )
+#else
+#define WEBOS_MP_ALLOC( p, n )
+#define WEBOS_MP_FREE( p )
+#endif
+
 void *CStdMemAlloc::Alloc( size_t nSize )
 {
 	PROFILE_ALLOC(Malloc);
@@ -1489,6 +1721,7 @@ void *CStdMemAlloc::Alloc( size_t nSize )
 #endif
 
 	pMem = malloc( nSize );
+	WEBOS_MP_ALLOC( pMem, nSize );
 	ApplyMemoryInitializations( pMem, nSize );
 		if ( !pMem )
 		{
@@ -1520,7 +1753,9 @@ void *CStdMemAlloc::Realloc( void *pMem, size_t nSize )
 	}
 #endif
 
+	WEBOS_MP_FREE( pMem );
 	void *pRet = realloc( pMem, nSize );
+	WEBOS_MP_ALLOC( pRet, nSize );
 		if ( !pRet )
 		{
 			SetCRTAllocFailed( nSize );
@@ -1553,6 +1788,7 @@ void CStdMemAlloc::Free( void *pMem )
 	}
 #endif
 
+	WEBOS_MP_FREE( pMem );
 	free( pMem );
 }
 

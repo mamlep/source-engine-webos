@@ -8,6 +8,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#ifdef PLATFORM_WEBOS
+#include <sys/prctl.h>
+#endif
 #include "tier0/dbg.h"
 #include "tier0/tslist.h"
 #include "tier0/icommandline.h"
@@ -403,7 +406,11 @@ private:
 
 	int Run()
 	{
-
+#ifdef PLATFORM_WEBOS
+		// OS-level thread name = pool name ("CmpJob0", "IOJob1", ...): the core placement in engine/host.cpp tells the
+		// compute pool from the rest by it
+		prctl( PR_SET_NAME, (unsigned long)GetName(), 0, 0, 0 );
+#endif
 
 		// Wait for either a call from the master thread, or an item in the queue...
 		unsigned waitResult;

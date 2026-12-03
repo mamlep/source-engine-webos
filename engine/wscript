@@ -344,6 +344,9 @@ def build(bld):
 				'audio/voice_record_mac_audioqueue.cpp',	#[$OSXALL]
 			]
 
+	if bld.env.WEBOS:
+		source += ['webos_panelrate.cpp']
+
 	includes = [
 		'.',
 		'../public',

@@ -579,6 +579,30 @@ inline bool R_CullNodeInternal( mnode_t *pNode, int &nClipMask, const Frustum_t&
 }
 
 
+// Everything R_CullNode decides with besides the node itself and the frustum handed in.
+unsigned int R_AreaCullSignature()
+{
+	unsigned int h = 2166136261u;
+	#define AREASIG_MIX( v ) h = ( h ^ (unsigned int)( v ) ) * 16777619u
+	AREASIG_MIX( g_bViewerInSolidSpace ? 1 : 0 );
+	for ( int i = 0; i < 32; i++ )
+		AREASIG_MIX( g_RenderAreaBits[i] );
+	for ( int a = 0; a < g_AreaCullInfo.Count(); a++ )
+	{
+		if ( !R_IsAreaVisible( a ) )
+			continue;
+		for ( int p = 0; p < FRUSTUM_NUMPLANES; p++ )
+		{
+			const cplane_t *pl = g_AreaCullInfo[a].m_Frustum.GetPlane( p );
+			const unsigned int *pBits = (const unsigned int *)&pl->normal;	// three floats, then dist
+			AREASIG_MIX( pBits[0] ); AREASIG_MIX( pBits[1] ); AREASIG_MIX( pBits[2] );
+			AREASIG_MIX( *(const unsigned int *)&pl->dist );
+		}
+	}
+	#undef AREASIG_MIX
+	return h;
+}
+
 bool R_CullNode( Frustum_t *pAreaFrustum, mnode_t *pNode, int& nClipMask )
 {
 	// Now cull to this area's frustum.

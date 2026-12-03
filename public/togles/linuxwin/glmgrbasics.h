@@ -140,6 +140,10 @@ void GLMEnableTrace( bool on );
 // Mimic PIX events so we can decorate debug spew
 DLL_EXPORT void	GLMBeginPIXEvent( const char *str );
 DLL_EXPORT void	GLMEndPIXEvent( void );
+#ifdef PLATFORM_WEBOS
+// GPU job timeline marker (glthread.cpp): queued into the GL stream, recorded with the GL thread's time
+DLL_EXPORT void	WebOS_GpuTLMark( int bBegin, const char *pName );
+#endif
 
 class CScopedGLMPIXEvent
 {

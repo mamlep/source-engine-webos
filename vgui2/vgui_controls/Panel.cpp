@@ -32,6 +32,11 @@
 #include <vgui_controls/Controls.h>
 #include "vgui_controls/Menu.h"
 #include "vgui_controls/MenuItem.h"
+#ifdef PLATFORM_WEBOS
+#include "vgui_controls/ComboBox.h"
+#include "vgui_controls/Slider.h"
+#include "vgui_controls/RadioButton.h"
+#endif
 
 #include "UtlSortVector.h"
 
@@ -2781,6 +2786,51 @@ bool Panel::IsKeyRebound( KeyCode code, int modifiers )
 static bool s_bSuppressRebindChecks = false;
 #endif // VGUI_USEKEYBINDINGMAPS
 
+#ifdef PLATFORM_WEBOS
+// TV remote / gamepad: there is no Tab key, which is the only way the stock PC dialogs move between controls.
+// Up/down on an ordinary dialog control moves the focus to the previous/next control in tab order instead
+// (left/right keep changing the value: sliders do that already, dropdowns see ComboBox::OnKeyCodeTyped).
+// Open dropdown lists, menus, list panels and console-style (controller UI) panels keep their own handling.
+static bool WebOS_DialogNav( Panel *pPanel, KeyCode keycode )
+{
+	int nDir = 0;
+	switch ( GetBaseButtonCode( keycode ) )
+	{
+	case KEY_UP:
+	case KEY_XBUTTON_UP:
+	case KEY_XSTICK1_UP:
+		nDir = -1;
+		break;
+	case KEY_DOWN:
+	case KEY_XBUTTON_DOWN:
+	case KEY_XSTICK1_DOWN:
+		nDir = 1;
+		break;
+	default:
+		return false;
+	}
+	if ( pPanel->IsConsoleStylePanel() || dynamic_cast< MenuItem * >( pPanel ) || dynamic_cast< RadioButton * >( pPanel ) )
+		return false;
+	ComboBox *pCombo = dynamic_cast< ComboBox * >( pPanel );
+	if ( pCombo )
+	{
+		if ( pCombo->IsDropdownVisible() )
+			return false;
+	}
+	else
+	{
+		TextEntry *pText = dynamic_cast< TextEntry * >( pPanel );
+		if ( pText ? pText->IsMultiline() : ( !dynamic_cast< Button * >( pPanel ) && !dynamic_cast< Slider * >( pPanel ) ) )
+			return false;
+	}
+	if ( nDir < 0 )
+		pPanel->RequestFocusPrev();
+	else
+		pPanel->RequestFocusNext();
+	return true;
+}
+#endif
+
 void Panel::InternalKeyCodeTyped( int code )
 {
 	if ( !ShouldHandleInputMessage() )
@@ -2820,6 +2870,11 @@ void Panel::InternalKeyCodeTyped( int code )
 		{
 			return;
 		}
+
+#ifdef PLATFORM_WEBOS
+		if ( WebOS_DialogNav( this, (KeyCode)code ) )
+			return;
+#endif
 
 		bool oldVal = s_bSuppressRebindChecks;
 		s_bSuppressRebindChecks = true;

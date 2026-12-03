@@ -133,12 +133,6 @@ template<EParticleSortKeyType eSortKeyMode> void s_GenerateData( Vector CameraPo
 
 #define TREATASINT(x) ( *(  ( (int32 const *)( &(x) ) ) ) )
 
-static bool SortLessFunc( const ParticleRenderData_t &left, const ParticleRenderData_t &right )
-{
-	return TREATASINT( left.m_flSortKey ) < TREATASINT( right.m_flSortKey );
-	
-}
-
 
 void CParticleCollection::GenerateSortedIndexList( Vector vecCamera, CParticleVisibilityData *pVisibilityData, bool bSorted )
 {
@@ -170,8 +164,16 @@ void CParticleCollection::GenerateSortedIndexList( Vector vecCamera, CParticleVi
 	if ( bSorted )
 	{
 		// sort the output in place
-		std::make_heap( s_SortedIndexList, s_SortedIndexList + m_nActiveParticles, SortLessFunc );
-		std::sort_heap( s_SortedIndexList, s_SortedIndexList + m_nActiveParticles, SortLessFunc );
+		// heap sort with the comparison as a functor so that it is inlined (same order as with a function pointer)
+		struct SortLess_t
+		{
+			inline bool operator()( const ParticleRenderData_t &left, const ParticleRenderData_t &right ) const
+			{
+				return TREATASINT( left.m_flSortKey ) < TREATASINT( right.m_flSortKey );
+			}
+		};
+		std::make_heap( s_SortedIndexList, s_SortedIndexList + m_nActiveParticles, SortLess_t() );
+		std::sort_heap( s_SortedIndexList, s_SortedIndexList + m_nActiveParticles, SortLess_t() );
 	}
 #endif
 }

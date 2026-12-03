@@ -1446,6 +1446,7 @@ void CParticleMgr::IncrementFrameCode()
 //-----------------------------------------------------------------------------
 void CParticleMgr::Simulate( float flTimeDelta )
 {
+	WEBOS_PHASE( "cl ParticleMgr::Simulate" );
 	g_nParticlesDrawn = 0;
 
 	if(!m_pMaterialSystem)
@@ -1812,7 +1813,10 @@ void CParticleMgr::UpdateNewEffects( float flTimeDelta )
 
 	BeginSimulateParticles();
 	CUtlVector<CNewParticleEffect *> particlesToSimulate;
-	BuildParticleSimList( particlesToSimulate );
+	{
+		WEBOS_PHASE( "cl psys BuildParticleSimList" );
+		BuildParticleSimList( particlesToSimulate );
+	}
 	s_flThreadedPSystemTimeStep = flTimeDelta;
 
 	int nCount = particlesToSimulate.Count();
@@ -1820,6 +1824,7 @@ void CParticleMgr::UpdateNewEffects( float flTimeDelta )
 	// first, run non-reentrant part to get CP updates from entities
 	for( int i=0; i<nCount; i++ )
 	{
+		WEBOS_PHASE( "cl psys Update (control points)" );
 		// this one can call into random entity code which may not be thread-safe
 		particlesToSimulate[i]->Update( s_flThreadedPSystemTimeStep );
 		if ( nParticleStatsTriggerCount > 0 )
@@ -1839,6 +1844,7 @@ void CParticleMgr::UpdateNewEffects( float flTimeDelta )
 
 	if ( nCount )
 	{
+		WEBOS_PHASE( "cl psys simulate (all systems)" );
 		UpdateDirtySpatialPartitionEntities();
 		if ( !r_threaded_particles.GetBool() )
 		{
@@ -1870,6 +1876,7 @@ void CParticleMgr::UpdateNewEffects( float flTimeDelta )
 	// now, run non-reentrant part for updating changes
 	for( int i=0; i<nCount; i++)
 	{
+		WEBOS_PHASE( "cl psys DetectChanges" );
 		// this one can call into random entity code which may not be thread-safe
 		particlesToSimulate[i]->DetectChanges();
 	}
@@ -1943,7 +1950,7 @@ void CParticleMgr::UpdateAllEffects( float flTimeDelta )
 		pEffect->SetDrawn( false );
 
 		// Update the effect.
-		pEffect->m_pSim->Update( flTimeDelta );
+		{ WEBOS_PHASE( "cl old-style effect Update" ); pEffect->m_pSim->Update( flTimeDelta ); }
 
 		if ( pEffect->GetFirstFrameFlag() )
 			pEffect->SetFirstFrameFlag( false );

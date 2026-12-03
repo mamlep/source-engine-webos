@@ -318,7 +318,10 @@ void* SendProxy_SendLocalDataTable( const SendProp *pProp, const void *pStruct, 
 float AssignRangeMultiplier( int nBits, double range )
 {
 	uint32 iHighValue;
-	if ( nBits == 32 )
+	// nBits <= 0 comes from unscaled floats (SendPropTime passes -1), whose multiplier is never used. Shifting by it
+	// is undefined: with link-time optimisation clang dropped the rest of SendPropFloat, leaving such props without
+	// a proxy function.
+	if ( nBits <= 0 || nBits >= 32 )
 		iHighValue = 0xFFFFFFFE;
 	else
 		iHighValue = ((1 << (uint32)nBits) - 1);

@@ -1012,3 +1012,12 @@ void ForceMatSysRestore()
 }
 
 #endif
+
+#ifdef PLATFORM_WEBOS
+// host frame (host.cpp): outside a level the shader warm-up (game/client/viewrender.cpp) counts as not done
+void WebOS_WarmFrame( bool bInLevel )
+{
+	if ( !bInLevel )
+		g_nWebOSWarmDone = 0;
+}
+#endif

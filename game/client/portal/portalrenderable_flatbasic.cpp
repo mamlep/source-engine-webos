@@ -670,6 +670,54 @@ void CPortalRenderable_FlatBasic::DrawPreStencilMask( void )
 	}
 }
 
+void CPortalRenderable_FlatBasic::DrawEarlyZMask( const Vector &vCameraOrigin )
+{
+	if ( m_fOpenAmount < 1.0f )
+		return; // still opening: the hole grows and the rim effect refracts the wall around it
+
+	// Not close (the render fix mesh and the closeness fudge in ShouldUpdatePortalView_BasedOnView apply there), not so far
+	// that 0.125 units stop resolving in the depth buffer, and clearly in front of the plane.
+	const Vector vToCamera = vCameraOrigin - m_ptOrigin;
+	const float fCamDist = m_vForward.Dot( vToCamera );
+	const float fLenSqr = vToCamera.LengthSqr();
+	if ( fCamDist < 4.0f || fLenSqr < 2.0f * (PORTAL_HALF_HEIGHT * PORTAL_HALF_HEIGHT) || fLenSqr > 2000.0f * 2000.0f )
+		return;
+
+	// The stencil hole (portal_refract stage 1, DrawSimplePortalMesh at 0.25 in front) is fully open where
+	// length( (uv*1.075 - 0.0375)*2 - 1 ) <= 1: an oval of 1/1.075 of the quad. Take a polygon inscribed in a slightly
+	// smaller oval on that plane, then project it from the camera onto the plane 0.125 in front: on screen it is the same
+	// polygon, so it covers only hole pixels, while its depth stays behind the hole quad and in front of the wall.
+	const int nVerts = 32;
+	const float fScale = 0.99f / 1.075f;
+	const float fHolePlane = 0.25f, fZPlane = 0.125f;
+	const float fProject = (fCamDist - fZPlane) / (fCamDist - fHolePlane);
+
+	CMatRenderContextPtr pRenderContext( materials );
+	pRenderContext->Bind( (IMaterial *)(const IMaterial *)g_pPortalRender->m_MaterialsAccess.m_WriteZ_Model, GetClientRenderable() );
+	pRenderContext->MatrixMode( MATERIAL_MODEL );
+	pRenderContext->PushMatrix();
+	pRenderContext->LoadIdentity();
+
+	CMeshBuilder meshBuilder;
+	IMesh *pMesh = pRenderContext->GetDynamicMesh( false );
+	meshBuilder.Begin( pMesh, MATERIAL_POLYGON, nVerts );
+	const Vector ptHoleCenter = m_ptOrigin + m_vForward * fHolePlane;
+	for ( int i = 0; i != nVerts; ++i )
+	{
+		float s, c;
+		SinCos( (2.0f * M_PI_F / nVerts) * i, &s, &c );
+		const Vector ptHole = ptHoleCenter + m_vRight * (PORTAL_HALF_WIDTH * fScale * c) + m_vUp * (PORTAL_HALF_HEIGHT * fScale * s);
+		const Vector ptZ = vCameraOrigin + (ptHole - vCameraOrigin) * fProject;
+		meshBuilder.Position3fv( &ptZ.x );
+		meshBuilder.AdvanceVertex();
+	}
+	meshBuilder.End();
+	pMesh->Draw();
+
+	pRenderContext->MatrixMode( MATERIAL_MODEL );
+	pRenderContext->PopMatrix();
+}
+
 void CPortalRenderable_FlatBasic::DrawStencilMask( void )
 {
 	DrawSimplePortalMesh( m_Materials.m_Portal_Stencil_Hole );
@@ -795,8 +843,15 @@ void CPortalRenderable_FlatBasic::DrawComplexPortalMesh( const IMaterial *pMater
 	//pRenderContext->Flush( false );	
 }
 
+#ifdef PLATFORM_WEBOS
+int g_nWebOSDepthDoublerUsedFrame = -1000;	// last frame a portal was drawn with the depth doubler texture
+#endif
+
 void CPortalRenderable_FlatBasic::DrawDepthDoublerMesh( float fForwardOffsetModifier )
 {
+#ifdef PLATFORM_WEBOS
+	g_nWebOSDepthDoublerUsedFrame = gpGlobals->framecount;
+#endif
 	IMaterialVar *pDepthDoubleViewMatrixVar = s_FlatBasicPortalDrawingMaterials.m_Materials.m_PortalDepthDoubler->FindVar( "$alternateviewmatrix", NULL, false );
 	if ( pDepthDoubleViewMatrixVar )
 		pDepthDoubleViewMatrixVar->SetMatrixValue( m_InternallyMaintainedData.m_DepthDoublerTextureView );

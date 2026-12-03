@@ -24,8 +24,16 @@
 #include "view.h"
 #include "viewrender.h"
 
+#if defined( PORTAL ) && defined( PLATFORM_WEBOS )
+#include "PortalRender.h"
+#endif
+
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
+
+#if defined( PORTAL ) && defined( PLATFORM_WEBOS )
+static ConVar r_portal_cull_ents_to_frustum( "r_portal_cull_ents_to_frustum", "1", 0, "Portal views: also cull entities against the frustum through the portal, not only against the area frustum" );
+#endif
 
 class VMatrix;  // forward decl
 
@@ -1506,6 +1514,9 @@ static RenderGroup_t DetectBucketedRenderGroup( RenderGroup_t group, float fDime
 void CClientLeafSystem::CollateRenderablesInLeaf( int leaf, int worldListLeafIndex,	const SetupRenderInfo_t &info )
 {
 	bool portalTestEnts = r_PortalTestEnts.GetBool() && !r_portalsopenall.GetBool();
+#if defined( PORTAL ) && defined( PLATFORM_WEBOS )
+	const bool bPortalViewCull = g_pPortalRender->IsRenderingPortal() && r_portal_cull_ents_to_frustum.GetBool();
+#endif
 	
 	// Place a fake entity for static/opaque ents in this leaf
 	AddRenderableToRenderList( *info.m_pRenderList, NULL, worldListLeafIndex, RENDER_GROUP_OPAQUE_STATIC, NULL );
@@ -1572,6 +1583,12 @@ void CClientLeafSystem::CollateRenderablesInLeaf( int leaf, int worldListLeafInd
 			VPROF( "r_PortalTestEnts" );
 			if ( !engine->DoesBoxTouchAreaFrustum( absMins, absMaxs, renderable.m_Area ) )
 				continue;
+#if defined( PORTAL ) && defined( PLATFORM_WEBOS )
+			// In a view through a portal the view frustum is the narrow one through the portal's outline, while the
+			// area frustum covers the camera's whole field of view: test both.
+			if ( bPortalViewCull && engine->CullBox( absMins, absMaxs ) )
+				continue;
+#endif
 		}
 		else
 		{

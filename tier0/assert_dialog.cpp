@@ -23,6 +23,10 @@
 #include <dlfcn.h>
 #endif
 
+#if defined( POSIX ) && PLATFORM_GLIBC
+#include <execinfo.h>
+#endif
+
 #if defined( USE_SDL )
 
 // We lazily load the SDL shared object, and only reference functions if it's

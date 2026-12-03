@@ -1045,6 +1045,12 @@ bool Map_CheckForHDR( model_t *pModel, const char *pLoadName )
 	bool bEnableHDR = ( IsX360() && bHasHDR ) ||
 		( bHasHDR &&
 		( g_pMaterialSystemHardwareConfig->GetDXSupportLevel() >= 90 ) );
+#ifdef PLATFORM_WEBOS
+	// No HDR lighting when the renderer has no HDR mode (GLES without 16-bit integer textures): it would be drawn
+	// through the LDR shaders, untonemapped.
+	if ( !IsX360() && !g_pMaterialSystemHardwareConfig->SupportsHDRMode( HDR_TYPE_INTEGER ) )
+		bEnableHDR = false;
+#endif
 	
 	EnableHDR( bEnableHDR );
 

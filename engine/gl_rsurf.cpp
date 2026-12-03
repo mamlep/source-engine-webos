@@ -2263,6 +2263,7 @@ bool Shader_LeafContainsTranslucentSurfaces( IWorldRenderList *pRenderListIn, in
 
 void Shader_DrawTranslucentSurfaces( IWorldRenderList *pRenderListIn, int sortIndex, unsigned long flags, bool bShadowDepth )
 {
+	WEBOS_PHASE( "eng DrawTranslucentSurfaces" );
 	if ( !r_drawtranslucentworld.GetBool() )
 		return;
 
@@ -2646,6 +2647,34 @@ static void R_RecursiveWorldNodeNoCull( CWorldRenderList *pRenderList, mnode_t *
 // Input  : *node - BSP node
 //-----------------------------------------------------------------------------
 
+// ---- world traversal record / replay ----
+// A view that contains portals builds its world lists twice per frame: before drawing, and again after its nested
+// portal views overwrote the engine-global state (decal/overlay lists, visibility marks). Both builds walk the BSP
+// tree to the same decisions.
+// The walk's only effects are its calls to R_DrawLeaf and R_DrawSurface, in order. That sequence is recorded with a
+// signature of everything the walk's decisions depend on (frame, eye position, frustum, area culling state, view
+// clusters). A later build in the same frame with the same signature replays the calls instead of walking the tree:
+// identical lists and global state. Anything new the walk comes to depend on must go into the signature.
+// r_worldlist_replay 0 = always walk; 2 = walk as well and compare the two sequences (prints mismatches).
+#ifdef PLATFORM_WEBOS
+#define WORLDLIST_REPLAY_DEFAULT "1"
+#else
+#define WORLDLIST_REPLAY_DEFAULT "0"	// other platforms: off by default
+#endif
+static ConVar r_worldlist_replay( "r_worldlist_replay", WORLDLIST_REPLAY_DEFAULT, 0, "Reuse the recorded world traversal when a view rebuilds its lists in the same frame (0 = off, 2 = verify against a real traversal)" );
+struct WorldWalkRecord_t
+{
+	unsigned int m_Sig[40];
+	int m_nSigCount;
+	bool m_bValid;
+	CUtlVector<uintp> m_Events;	// leaf pointer, or ( surface index << 1 ) | 1
+};
+enum { WORLD_WALK_RECORDS = 4 };
+static WorldWalkRecord_t s_WorldWalk[WORLD_WALK_RECORDS];
+static int s_nWorldWalkNext = 0;
+static CUtlVector<uintp> *s_pWorldWalkRec = NULL;
+static int s_nWorldWalkReplays = 0, s_nWorldWalkWalks = 0, s_nWorldWalkMismatch = 0;
+
 static void R_RecursiveWorldNode( CWorldRenderList *pRenderList, mnode_t *node, int nCullMask )
 {
 	int			side;
@@ -2686,6 +2715,8 @@ static void R_RecursiveWorldNode( CWorldRenderList *pRenderList, mnode_t *node, 
 		// if a leaf node, draw stuff
 		if (node->contents >= 0)
 		{
+			if ( s_pWorldWalkRec )
+				s_pWorldWalkRec->AddToTail( (uintp)node );
 			R_DrawLeaf( pRenderList, (mleaf_t *)node );
 			return;
 		}
@@ -2742,6 +2773,8 @@ static void R_RecursiveWorldNode( CWorldRenderList *pRenderList, mnode_t *node, 
 			if ( !(nFlags & SURFDRAW_UNDERWATER) && ( side ^ !!(nFlags & SURFDRAW_PLANEBACK)) )
 				continue;		// wrong side
 
+			if ( s_pWorldWalkRec )
+				s_pWorldWalkRec->AddToTail( ( (uintp)i << 1 ) | 1 );
 			R_DrawSurface( pRenderList, surfID );
 		}
 
@@ -2749,6 +2782,105 @@ static void R_RecursiveWorldNode( CWorldRenderList *pRenderList, mnode_t *node, 
 		// NOTE: With this while loop, this is identical to just calling
 		// R_RecursiveWorldNode (node->children[!side], nCullMask );
 		node = node->children[!side];
+	}
+}
+
+// the walk, or its replay from a record made earlier in this frame with the same inputs
+static void R_WalkWorldRecorded( CWorldRenderList *pRenderList, int nCullMask )
+{
+	extern unsigned int Map_VisSignature();
+	extern unsigned int R_AreaCullSignature();
+	extern int host_framecount;
+	const int nMode = r_worldlist_replay.GetInt();
+	if ( nMode <= 0 )
+	{
+		R_RecursiveWorldNode( pRenderList, host_state.worldbrush->nodes, nCullMask );
+		return;
+	}
+
+	COMPILE_TIME_ASSERT( 6 + 4 * FRUSTUM_NUMPLANES + 2 <= ARRAYSIZE( s_WorldWalk[0].m_Sig ) );
+	unsigned int sig[ ARRAYSIZE( s_WorldWalk[0].m_Sig ) ];
+	int n = 0;
+	sig[n++] = (unsigned int)host_framecount;
+	sig[n++] = (unsigned int)(uintp)host_state.worldbrush;
+	sig[n++] = (unsigned int)nCullMask;
+	sig[n++] = *(const unsigned int *)&modelorg[0];
+	sig[n++] = *(const unsigned int *)&modelorg[1];
+	sig[n++] = *(const unsigned int *)&modelorg[2];
+	for ( int p = 0; p < FRUSTUM_NUMPLANES; p++ )
+	{
+		const cplane_t *pl = g_Frustum.GetPlane( p );
+		const unsigned int *pBits = (const unsigned int *)&pl->normal;
+		sig[n++] = pBits[0]; sig[n++] = pBits[1]; sig[n++] = pBits[2];
+		sig[n++] = *(const unsigned int *)&pl->dist;
+	}
+	sig[n++] = Map_VisSignature();
+	// (not r_visframecount: it differs between the two builds, but the marked set is a function of the view clusters)
+	sig[n++] = R_AreaCullSignature();
+
+	WorldWalkRecord_t *pHit = NULL;
+	for ( int r = 0; r < WORLD_WALK_RECORDS && !pHit; r++ )
+	{
+		if ( s_WorldWalk[r].m_bValid && s_WorldWalk[r].m_nSigCount == n && !memcmp( s_WorldWalk[r].m_Sig, sig, n * sizeof( unsigned int ) ) )
+			pHit = &s_WorldWalk[r];
+	}
+
+	if ( pHit && nMode == 1 )
+	{
+		const uintp *pEv = pHit->m_Events.Base();
+		const int nEv = pHit->m_Events.Count();
+		for ( int k = 0; k < nEv; k++ )
+		{
+			const uintp ev = pEv[k];
+			if ( ev & 1 )
+				R_DrawSurface( pRenderList, SurfaceHandleFromIndex( (int)( ev >> 1 ) ) );
+			else
+				R_DrawLeaf( pRenderList, (mleaf_t *)ev );
+		}
+		s_nWorldWalkReplays++;
+		return;
+	}
+
+	// walk and record (verify mode: into a scratch list that is then compared with the earlier record)
+	static CUtlVector<uintp> s_Scratch;
+	WorldWalkRecord_t *pRec = NULL;
+	CUtlVector<uintp> *pInto = &s_Scratch;
+	if ( !pHit )
+	{
+		pRec = &s_WorldWalk[ s_nWorldWalkNext ];
+		s_nWorldWalkNext = ( s_nWorldWalkNext + 1 ) % WORLD_WALK_RECORDS;
+		pRec->m_bValid = false;
+		pInto = &pRec->m_Events;
+	}
+	pInto->RemoveAll();
+	s_pWorldWalkRec = pInto;
+	R_RecursiveWorldNode( pRenderList, host_state.worldbrush->nodes, nCullMask );
+	s_pWorldWalkRec = NULL;
+	s_nWorldWalkWalks++;
+	if ( pRec )
+	{
+		memcpy( pRec->m_Sig, sig, n * sizeof( unsigned int ) );
+		pRec->m_nSigCount = n;
+		pRec->m_bValid = true;
+	}
+	else
+	{
+		// verify mode with an earlier record of the same inputs: the sequences must be equal
+		const bool bSame = ( pHit->m_Events.Count() == s_Scratch.Count() )
+			&& !memcmp( pHit->m_Events.Base(), s_Scratch.Base(), s_Scratch.Count() * sizeof( uintp ) );
+		s_nWorldWalkReplays++;
+		if ( !bSame )
+			s_nWorldWalkMismatch++;
+	}
+	if ( nMode >= 2 && ( host_framecount % 600 ) == 0 )
+	{
+		static int s_nLastPrint = -1;
+		if ( s_nLastPrint != host_framecount )
+		{
+			s_nLastPrint = host_framecount;
+			printf( "WORLDWALK verify: %d walks, %d repeated builds compared, %d MISMATCHES in the last 600 frames\n", s_nWorldWalkWalks, s_nWorldWalkReplays, s_nWorldWalkMismatch );
+			s_nWorldWalkWalks = s_nWorldWalkReplays = s_nWorldWalkMismatch = 0;
+		}
 	}
 }
 
@@ -2989,6 +3121,7 @@ static void SpewLeaf()
 void R_BuildWorldLists( IWorldRenderList *pRenderListIn, WorldListInfo_t* pInfo, 
 	int iForceViewLeaf, const VisOverrideData_t* pVisData, bool bShadowDepth /* = false */, float *pWaterReflectionHeight )
 {
+	WEBOS_PHASE( "eng R_BuildWorldLists" );
 	CWorldRenderList *pRenderList = assert_cast<CWorldRenderList *>(pRenderListIn);
 	// Safety measure just in case. I haven't seen that we need this, but...
 	if ( g_LostVideoMemory )
@@ -3026,7 +3159,7 @@ void R_BuildWorldLists( IWorldRenderList *pRenderListIn, WorldListInfo_t* pInfo,
 		}
 		else
 		{
-			R_RecursiveWorldNode( pRenderList, host_state.worldbrush->nodes, r_frustumcullworld.GetBool() ? FRUSTUM_CLIP_ALL : FRUSTUM_SUPPRESS_CLIPPING );
+			R_WalkWorldRecorded( pRenderList, r_frustumcullworld.GetBool() ? FRUSTUM_CLIP_ALL : FRUSTUM_SUPPRESS_CLIPPING );
 		}
 	}
 	else
@@ -3259,6 +3392,7 @@ int g_DebugSurfIndex = -1;
 
 void R_DrawWorldLists( IWorldRenderList *pRenderListIn, unsigned long flags, float waterZAdjust )
 {
+	WEBOS_PHASE( "eng R_DrawWorldLists" );
 	CWorldRenderList *pRenderList = assert_cast<CWorldRenderList *>(pRenderListIn);
 	if ( g_bTextMode || g_LostVideoMemory )
 		return;
@@ -4632,8 +4766,37 @@ void R_DrawBrushModel( IClientEntity *baseentity, model_t *model,
 	
 	if ( model->flags & MODELFLAG_FRAMEBUFFER_TEXTURE )
 	{
-		CMatRenderContextPtr pRenderContextMat( materials );
-		pRenderContext->CopyRenderTargetToTexture( pRenderContextMat->GetFrameBufferCopyTexture( 0 ) );
+#ifdef PLATFORM_WEBOS
+		// Every refracting brush model (glass) copies the framebuffer when drawn, in every view. On a tile-based GPU
+		// each mid-frame copy writes out and reloads the whole frame. Models beyond the cap reuse the last copy.
+		extern int host_framecount;
+		static ConVar webos_max_fb_copies( "webos_max_fb_copies", "1", 0, "webOS: framebuffer copies per frame for refracting brush models (glass)" );
+		static int s_nCopyFrame = -1, s_nCopies = 0;
+		if ( s_nCopyFrame != host_framecount )
+		{
+			s_nCopyFrame = host_framecount;
+			s_nCopies = 0;
+		}
+		if ( s_nCopies++ < webos_max_fb_copies.GetInt() )
+#endif
+		{
+#ifdef PLATFORM_WEBOS
+			// diagnostics: touch /tmp/fbcopy_log -> which brush model asks for the copy (file polled every 300 frames)
+			static int s_nCheckFrame = -1000;
+			if ( host_framecount - s_nCheckFrame > 300 && ( s_nCheckFrame = host_framecount, access( "/tmp/fbcopy_log", F_OK ) == 0 ) )
+			{
+				char szName[128] = "?";
+				V_strncpy( szName, modelloader->GetName( model ), sizeof( szName ) );
+				Vector vMins = model->mins, vMaxs = model->maxs;
+				printf( "FBCOPY by brush model %s origin %.0f %.0f %.0f mins %.0f %.0f %.0f maxs %.0f %.0f %.0f, entity class %s, first surface material %s\n", szName, origin.x, origin.y, origin.z,
+					vMins.x, vMins.y, vMins.z, vMaxs.x, vMaxs.y, vMaxs.z,
+					baseentity && baseentity->GetClientNetworkable() && baseentity->GetClientNetworkable()->GetClientClass() ? baseentity->GetClientNetworkable()->GetClientClass()->GetName() : "?",
+					MSurf_TexInfo( SurfaceHandleFromIndex( model->brush.firstmodelsurface, model->brush.pShared ) )->material->GetName() );
+			}
+#endif
+			CMatRenderContextPtr pRenderContextMat( materials );
+			pRenderContext->CopyRenderTargetToTexture( pRenderContextMat->GetFrameBufferCopyTexture( 0 ) );
+		}
 	}
 
 	if ( s_pBrushRenderOverride )

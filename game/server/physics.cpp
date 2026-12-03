@@ -1670,6 +1670,7 @@ void PortalPhysFrame( float deltaTime ) //small wrapper for PhysFrame that simul
 // Advance physics by time (in seconds)
 void PhysFrame( float deltaTime )
 {
+	WEBOS_PHASE( "sv PhysFrame" );
 	static int lastObjectCount = 0;
 	entitem_t *pItem;
 

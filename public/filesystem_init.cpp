@@ -312,6 +312,14 @@ bool FileSystem_GetExecutableDir( char *exedir, int exeDirLen )
 #else
 	exedir[0] = 0;
 
+#ifdef PLATFORM_WEBOS // set by the webOS launcher: binaries in the app dir, game data elsewhere
+	if ( getenv("APP_LIB_PATH") && *getenv("APP_LIB_PATH") )
+	{
+		Q_snprintf( exedir, exeDirLen, "%s", getenv("APP_LIB_PATH") );
+		return true;
+	}
+#endif
+
 	if ( s_bUseVProjectBinDir )
 	{
 		const char *pProject = GetVProjectCmdLineValue();
@@ -367,6 +375,13 @@ static bool FileSystem_GetBaseDir( char *baseDir, int baseDirLen )
 	strncpy(baseDir, getenv("VALVE_GAME_PATH"), baseDirLen);
 	return true;
 #else
+#ifdef PLATFORM_WEBOS
+	if ( getenv("VALVE_GAME_PATH") && *getenv("VALVE_GAME_PATH") )
+	{
+		Q_snprintf( baseDir, baseDirLen, "%s", getenv("VALVE_GAME_PATH") );
+		return true;
+	}
+#endif
 	if ( FileSystem_GetExecutableDir( baseDir, baseDirLen ) )
 	{
 		Q_StripFilename( baseDir );

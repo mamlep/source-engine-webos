@@ -149,6 +149,11 @@ void V_RenderVGuiOnly_NoSwap()
 	}
 }
 
+#ifdef PLATFORM_WEBOS
+// read through ConVarRefs in gl_screen.cpp and gl_shader.cpp (Shader_SwapBuffers holds the presents)
+ConVar webos_load_keep_frame( "webos_load_keep_frame", "1", 0, "webOS: keep the last game frame on screen during in-game level loads instead of a black screen" );
+#endif
+
 //-----------------------------------------------------------------------------
 // Purpose: Renders only vgui (for loading progress) including buffer swapping and vgui simulation
 //-----------------------------------------------------------------------------
@@ -223,6 +228,7 @@ void FullViewColorAdjustment( )
 //-----------------------------------------------------------------------------
 void V_RenderView( void )
 {
+	WEBOS_PHASE( "V_RenderView" );
 	VPROF( "V_RenderView" );
 	MDLCACHE_COARSE_LOCK_(g_pMDLCache);
 

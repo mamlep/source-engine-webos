@@ -39,6 +39,24 @@
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
 
+#ifdef PLATFORM_WEBOS
+// - centroid is dropped: the varying packing (webos_varypack.inl) only rewrites plain "in/out vec4 oTn;" declarations,
+//   and centroid only matters with multisampling.
+// - gl_Position is invariant: Mali optimises per program and the packing makes per-layout variants, but multipass
+//   depth-equal draws need bit-identical depth from one vertex shader in every program it is linked into.
+// - pc[]/vc[] are declared highp explicitly: the precision pass (webos_fragprec.inl) looks for that declaration and
+//   adds a mediump twin.
+#define GLSL_CENTROID_IN	"in vec4"
+#define GLSL_CENTROID_OUT	"out vec4"
+#define GLSL_INVARIANT_POS	"invariant gl_Position;\n"
+#define GLSL_CONST_PREC		"highp "
+#else
+#define GLSL_CENTROID_IN	"centroid in vec4"
+#define GLSL_CENTROID_OUT	"centroid out vec4"
+#define GLSL_INVARIANT_POS	""
+#define GLSL_CONST_PREC		""
+#endif
+
 #ifdef POSIX
 #define strcat_s( a, b, c) V_strcat( a, c, b )
 #endif
@@ -1353,7 +1371,7 @@ void D3DToGL::PrintParameterToString ( uint32 dwToken, uint32 dwSourceOrDest, ch
 					// Is this iterator centroid?
 					if ( m_nCentroidMask & ( 0x00000001 << dwRegNum ) )
 					{
-						V_snprintf( buff, sizeof( buff ), "centroid in vec4 oT%d", dwRegNum ); // centroid varying
+						V_snprintf( buff, sizeof( buff ), GLSL_CENTROID_IN " oT%d", dwRegNum ); // centroid varying
 					}
 					else
 					{
@@ -1924,7 +1942,7 @@ void D3DToGL::Handle_DCL()
 					char buf[256];
 					if ( m_nCentroidMask & ( 0x00000001 << dwUsageIndex ) )
 					{
-						V_snprintf( buf, sizeof( buf ), "centroid in vec4 oT%d;\n", dwUsageIndex ); // centroid varying
+						V_snprintf( buf, sizeof( buf ), GLSL_CENTROID_IN " oT%d;\n", dwUsageIndex ); // centroid varying
 					}
 					else
 					{
@@ -3031,7 +3049,7 @@ void D3DToGL::WriteGLSLOutputVariableAssignments()
 				char buf[256];
 				if ( m_nCentroidMask & ( 0x00000001 << dwUsageIndex ) )
 				{
-					V_snprintf( buf, sizeof( buf ), "centroid out vec4 oT%d;\n", dwUsageIndex ); // centroid varying
+					V_snprintf( buf, sizeof( buf ), GLSL_CENTROID_OUT " oT%d;\n", dwUsageIndex ); // centroid varying
 				}
 				else
 				{
@@ -3293,7 +3311,7 @@ int D3DToGL::TranslateShader( uint32* code, CUtlBuffer *pBufDisassembledCode, bo
 	else // vertex shader
 	{
 		m_bGenerateSRGBWriteSuffix = false;
-		V_snprintf( (char *)m_pBufHeaderCode->Base(), m_pBufHeaderCode->Size(), GLSL_VERSION "precision highp float;\n#define attribute in\n#define varying out\n%s//ATTRIBMAP-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx\n", glslExtText );
+		V_snprintf( (char *)m_pBufHeaderCode->Base(), m_pBufHeaderCode->Size(), GLSL_VERSION "precision highp float;\n" GLSL_INVARIANT_POS "#define attribute in\n#define varying out\n%s//ATTRIBMAP-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx-xx\n", glslExtText );
 
 		// find that first '-xx' which is where the attrib map will be written later.
 		pAttribMapStart = strstr( (char *)m_pBufHeaderCode->Base(), "-xx" ) + 1;
@@ -3649,7 +3667,7 @@ int D3DToGL::TranslateShader( uint32* code, CUtlBuffer *pBufDisassembledCode, bo
 		PrintToBuf( *m_pBufHeaderCode, "//HIGHWATERBONE-%i\n", m_nHighestBoneRegister + 1 );
 	}
 
-	PrintToBuf( *m_pBufHeaderCode, "\nuniform vec4 %s[%d];\n", m_bVertexShader ? "vc" : "pc", m_nHighestRegister + 1 );
+	PrintToBuf( *m_pBufHeaderCode, "\nuniform " GLSL_CONST_PREC "vec4 %s[%d];\n", m_bVertexShader ? "vc" : "pc", m_nHighestRegister + 1 );
 
 	if ( ( m_nHighestBoneRegister >= 0 ) && ( m_bVertexShader ) && ( m_bGenerateBoneUniformBuffer ) )
 	{
@@ -3803,6 +3821,10 @@ int D3DToGL::TranslateShader( uint32* code, CUtlBuffer *pBufDisassembledCode, bo
 			// Apply half pixel offset (0.5f pixel offset D3D) to output vertices to account for the pixel center difference between D3D9 and OpenGL.
 			// This is the actual work in the shader. This works out to be 0.5 pixels wide because clip space is 2 units wide (-1, 1).
 			StrcatToALUCode( "vTempPos.xy += vcscreen.xy * vTempPos.w;\n" );
+#ifdef PLATFORM_WEBOS
+			// +1 for render targets, -1 when the draw goes straight into the window surface (final pass of the frame)
+			StrcatToALUCode( "vTempPos.y *= vcscreen.z;\n" );
+#endif
 
 			StrcatToALUCode( "gl_Position = vTempPos;\n" );
 		}
@@ -3836,7 +3858,7 @@ int D3DToGL::TranslateShader( uint32* code, CUtlBuffer *pBufDisassembledCode, bo
 					{
 						if ( m_nCentroidMask & ( 0x00000001 << i ) )
 						{
-							V_snprintf( outTexCoordBuff, sizeof( outTexCoordBuff ), "centroid out vec4 oT%d;\n", i ); // centroid varying
+							V_snprintf( outTexCoordBuff, sizeof( outTexCoordBuff ), GLSL_CENTROID_OUT " oT%d;\n", i ); // centroid varying
 							StrcatToHeaderCode( outTexCoordBuff );
 						}
 						else

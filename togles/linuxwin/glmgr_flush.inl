@@ -1,3 +1,49 @@
+// Upload a range of vec4 constants: firstSlot..firstSlot+count-1 of the bound pair's array, from m_values[srcSlot...].
+#ifdef PLATFORM_WEBOS
+// Equality of two 16-byte constant registers, inline (memcmp compiled to a libc call per constant).
+static FORCEINLINE bool WebOS_Eq16( const void *a, const void *b )
+{
+	uint32 x[4], y[4];
+	memcpy( x, a, 16 );
+	memcpy( y, b, 16 );
+	return ( ( x[0] ^ y[0] ) | ( x[1] ^ y[1] ) | ( x[2] ^ y[2] ) | ( x[3] ^ y[3] ) ) == 0;
+}
+
+// Skips elements without a location (the driver strips elements the shader never reads) and elements the program
+// already holds (CGLMShaderPair::m_UniformCache): the driver handles glUniform4fv one element at a time.
+#define GLM_UPLOAD_UNIFORM_RANGE( type, firstSlot, count, srcSlot ) \
+	do { \
+		int _i = ( firstSlot ); \
+		const int _end = _i + ( count ), _d = ( srcSlot ) - _i; \
+		float (*_cache)[4] = m_pBoundPair->m_UniformCache[type]; \
+		float (*_vals)[4] = m_programParamsF[type].m_values; \
+		const GLint *_loc = m_pBoundPair->m_UniformBufferParams[type]; \
+		while ( _i < _end ) \
+		{ \
+			if ( _loc[_i] < 0 || WebOS_Eq16( _cache[_i], _vals[_i + _d] ) ) \
+			{ \
+				_i++; \
+				continue; \
+			} \
+			/* a run of changed constants; one unchanged constant inside a run is cheaper to send than a second call */ \
+			int _last = _i, _j = _i + 1; \
+			while ( _j < _end && _loc[_j] >= 0 && _j - _last <= 2 ) \
+			{ \
+				if ( !WebOS_Eq16( _cache[_j], _vals[_j + _d] ) ) \
+					_last = _j; \
+				_j++; \
+			} \
+			const int _n = _last - _i + 1; \
+			gGL->glUniform4fv( _loc[_i], _n, &_vals[_i + _d][0] ); \
+			memcpy( _cache[_i], _vals[_i + _d], _n * 16 ); \
+			_i = _last + 1; \
+		} \
+	} while ( 0 )
+#else
+#define GLM_UPLOAD_UNIFORM_RANGE( type, firstSlot, count, srcSlot ) \
+	gGL->glUniform4fv( m_pBoundPair->m_UniformBufferParams[type][firstSlot], ( count ), &m_programParamsF[type].m_values[srcSlot][0] )
+#endif
+
 // BE VERY VERY CAREFUL what you do in these function. They are extremely hot, and calling the wrong GL API's in here will crush perf. (especially on NVidia threaded drivers).
 
 #include "togles/linuxwin/glmgr.h"
@@ -178,11 +224,70 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 	}
 #endif
 
+#ifdef PLATFORM_WEBOS
+	// With alpha testing off, use the program variant whose fragment shader has no discard
+	// (see CGLMShaderPair::SetProgramPair): Mali can then reject hidden pixels before shading them.
+	static uint s_nLastNoAlphaTest = 0;
+	static int s_nNoDiscardOn = -1;
+	if ( s_nNoDiscardOn < 0 )
+	{
+		const char *pOpt = getenv( "WEBOS_ALWAYS_DISCARD" );
+		s_nNoDiscardOn = ( pOpt && atoi( pOpt ) ) ? 0 : 1;
+	}
+	extern int g_nGLTTestFlags;
+	extern int g_nWebOSAlphaDraws[4];
+	g_nWebOSAlphaDraws[( m_AlphaTestEnable.GetData().enable ? 1 : 0 ) + ( m_StencilTestEnable.GetData().enable ? 2 : 0 )]++;
+	// the emulated test is "discard when alpha < ref": with a reference of zero it can never fire, so such draws
+	// (e.g. the full-screen quads that clear depth inside a portal) can use the variant without discard as well
+	const bool bAlphaTestCanFail = m_AlphaTestEnable.GetData().enable && m_AlphaTestFunc.GetData().ref > 0.0f;
+	extern int g_nWebOSAlphaZeroRef;
+	if ( m_AlphaTestEnable.GetData().enable && !bAlphaTestCanFail )
+		g_nWebOSAlphaZeroRef++;
+	const uint nNoAlphaTest = ( s_nNoDiscardOn && ( !bAlphaTestCanFail || ( g_nGLTTestFlags & 2048 ) ) && !( g_nGLTTestFlags & 4096 && m_AlphaTestEnable.GetData().enable ) ) ? 1 : 0;
+	if ( nNoAlphaTest != s_nLastNoAlphaTest )
+	{
+		s_nLastNoAlphaTest = nNoAlphaTest;
+		m_bDirtyPrograms = true;
+	}
+	// Fragment constant 12 holds the shaders' run-time switches (fog type, depth to alpha, water fog to alpha, vertex
+	// alpha). When all four are exactly 0 or 1, a variant with these values written into the shader is used
+	// (cglmprogram.cpp). Env WEBOS_SPEC_PC12=0 turns it off.
+	static int s_nSpecOn = -1;
+	if ( s_nSpecOn < 0 )
+	{
+		const char *pOpt = getenv( "WEBOS_SPEC_PC12" );
+		s_nSpecOn = ( pOpt && !atoi( pOpt ) ) ? 0 : 1;
+	}
+	uint nSpec = 0;
+	if ( s_nSpecOn && !( g_nGLTTestFlags & 1048576 ) )
+	{
+		const float *c = m_programParamsF[kGLMFragmentProgram].m_values[12];
+		bool bBinary = true;
+		for ( int i = 0; i < 4; i++ )
+			bBinary = bBinary && ( c[i] == 0.0f || c[i] == 1.0f );
+		if ( bBinary )
+			nSpec = 2 | ( c[0] == 1.0f ? 4 : 0 ) | ( c[1] == 1.0f ? 8 : 0 ) | ( c[2] == 1.0f ? 16 : 0 ) | ( c[3] == 1.0f ? 32 : 0 );
+	}
+	static uint s_nLastSpec = 0;
+	if ( nSpec != s_nLastSpec )
+	{
+		s_nLastSpec = nSpec;
+		m_bDirtyPrograms = true;
+	}
+#endif
 	if ( m_bDirtyPrograms )
 	{
 		m_bDirtyPrograms = false;
 
+#ifdef PLATFORM_WEBOS
+		extern bool WebOS_FragReadsPc12( CGLMProgram *fp );
+		extern void WebOS_MatDump( CGLMProgram *vp, CGLMProgram *fp, uint nKeyBits );
+		const uint nKeyBits = nNoAlphaTest | ( ( nSpec && WebOS_FragReadsPc12( m_drawingProgram[ kGLMFragmentProgram ] ) ) ? nSpec : 0 );
+		CGLMShaderPair *pNewPair = m_pairCache->SelectShaderPair( m_drawingProgram[ kGLMVertexProgram ], m_drawingProgram[ kGLMFragmentProgram ], nKeyBits );
+		WebOS_MatDump( m_drawingProgram[ kGLMVertexProgram ], m_drawingProgram[ kGLMFragmentProgram ], nKeyBits );
+#else
 		CGLMShaderPair *pNewPair = m_pairCache->SelectShaderPair( m_drawingProgram[ kGLMVertexProgram ], m_drawingProgram[ kGLMFragmentProgram ], 0 );
+#endif
 
 		if ( pNewPair != m_pBoundPair )
 		{
@@ -192,7 +297,25 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 
 			if ( !pNewPair->m_valid )
 			{
+#ifdef PLATFORM_WEBOS
+				// first draw of a new pair: its uniform-location queries as one GL-thread job (cglmprogram.cpp)
+				extern bool WebOS_PairOneSync();
+				extern void GLT_RunSync( void ( *fn )( void * ), void *pArg, const char *pName );
+				struct PairTime_t { double t0; ~PairTime_t() { WebOS_HitchAdd( WEBOS_HITCH_PAIR_US, (int)( ( Plat_FloatTime() - t0 ) * 1e6 ) ); } } pairTime = { Plat_FloatTime() };
+				bool bValid;
+				if ( WebOS_PairOneSync() )
+				{
+					struct Args_t { CGLMShaderPair *pPair; bool bOk; } args = { pNewPair, false };
+					struct Local { static void Run( void *p ) { Args_t *a = (Args_t *)p; a->bOk = a->pPair->ValidateProgramPair(); } };
+					GLT_RunSync( &Local::Run, &args, "ValidateProgramPair" );
+					bValid = args.bOk;
+				}
+				else
+					bValid = pNewPair->ValidateProgramPair();
+				if ( !bValid )
+#else
 				if ( !pNewPair->ValidateProgramPair() )
+#endif
 				{
 					goto flush_error_exit;
 				}
@@ -344,7 +467,7 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 				// consts after the bones (c217 onwards), since we use the concatenated destination array vc[], upload these consts starting from vc[58]
 				if( numSlots > 0 )
 				{
-					gGL->glUniform4fv( m_pBoundPair->m_UniformBufferParams[kGLMVertexProgram][DXABSTRACT_VS_FIRST_BONE_SLOT], numSlots, &m_programParamsF[kGLMVertexProgram].m_values[(DXABSTRACT_VS_LAST_BONE_SLOT+1)][0] );
+					GLM_UPLOAD_UNIFORM_RANGE( kGLMVertexProgram, DXABSTRACT_VS_FIRST_BONE_SLOT, numSlots, (DXABSTRACT_VS_LAST_BONE_SLOT+1) );
 
 					dirtySlotHighWater = DXABSTRACT_VS_FIRST_BONE_SLOT;
 
@@ -360,7 +483,7 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 				// consts before the bones (c0-c57)
 				if( numSlots > 0 )
 				{
-					gGL->glUniform4fv( m_pBoundPair->m_UniformBufferParams[kGLMVertexProgram][firstDirtySlot], dirtySlotHighWater - firstDirtySlot, &m_programParamsF[kGLMVertexProgram].m_values[firstDirtySlot][0] );
+					GLM_UPLOAD_UNIFORM_RANGE( kGLMVertexProgram, firstDirtySlot, dirtySlotHighWater - firstDirtySlot, firstDirtySlot );
 
 					GL_BATCH_PERF( m_nTotalVSUniformCalls++; )
 					GL_BATCH_PERF( m_nTotalVSUniformsSet += dirtySlotHighWater - firstDirtySlot; )
@@ -421,7 +544,7 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 	#if GL_BATCH_TELEMETRY_ZONES
 				tmZone( TELEMETRY_LEVEL2, TMZF_NONE, "VSNonBoneUniformUpdate %u %u", firstDirtySlot, dirtySlotHighWater );
 	#endif
-				gGL->glUniform4fv( m_pBoundPair->m_UniformBufferParams[kGLMVertexProgram][firstDirtySlot], dirtySlotHighWater - firstDirtySlot, &m_programParamsF[kGLMVertexProgram].m_values[firstDirtySlot][0] );
+				GLM_UPLOAD_UNIFORM_RANGE( kGLMVertexProgram, firstDirtySlot, dirtySlotHighWater - firstDirtySlot, firstDirtySlot );
 
 				GL_BATCH_PERF( m_nTotalVSUniformCalls++; )
 				GL_BATCH_PERF( m_nTotalVSUniformsSet += dirtySlotHighWater - firstDirtySlot; )
@@ -597,6 +720,34 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 	{
 		GLint fconstLoc;
 		fconstLoc = m_pBoundPair->m_locFragmentParams;
+#ifdef PLATFORM_WEBOS
+		if ( m_pBoundPair->m_bHasFragParamsM )
+		{
+			// mediump copy of the constants ("pcm"), for the statements the precision pass narrowed
+			const int nMaxM = MIN( 256, (int)m_drawingProgram[kGLMFragmentProgram]->m_descs[kGLMGLSL].m_highWater );
+			const int nEndM = MIN( nMaxM, (int)m_programParamsF[kGLMFragmentProgram].m_dirtySlotHighWaterNonBone );
+			float (*pCacheM)[4] = m_pBoundPair->m_UniformCacheM;
+			float (*pVals)[4] = m_programParamsF[kGLMFragmentProgram].m_values;
+			const GLint *pLocM = m_pBoundPair->m_UniformBufferParamsM;
+			// one call per run of consecutive changed elements
+			for ( int i = m_programParamsF[kGLMFragmentProgram].m_firstDirtySlotNonBone; i < nEndM; i++ )
+			{
+				if ( pLocM[i] < 0 || WebOS_Eq16( pCacheM[i], pVals[i] ) )
+					continue;
+				int nRun = 1;
+				while ( i + nRun < nEndM && pLocM[i + nRun] >= 0 && !WebOS_Eq16( pCacheM[i + nRun], pVals[i + nRun] ) )
+					nRun++;
+				gGL->glUniform4fv( pLocM[i], nRun, &pVals[i][0] );
+				memcpy( pCacheM[i], pVals[i], 16 * nRun );
+				i += nRun - 1;
+			}
+			if ( fconstLoc < 0 )
+			{
+				m_programParamsF[kGLMFragmentProgram].m_firstDirtySlotNonBone = 256;
+				m_programParamsF[kGLMFragmentProgram].m_dirtySlotHighWaterNonBone = 0;
+			}
+		}
+#endif
 		if ( fconstLoc >= 0 )
 		{
 			const int nMaxUsedShaderSlots = m_drawingProgram[kGLMFragmentProgram]->m_descs[kGLMGLSL].m_highWater;
@@ -610,7 +761,7 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 				tmZone( TELEMETRY_LEVEL2, TMZF_NONE, "PSUniformUpdate %u %u", firstDirtySlot, dirtySlotHighWater );
 #endif
 
-				gGL->glUniform4fv( m_pBoundPair->m_UniformBufferParams[kGLMFragmentProgram][firstDirtySlot], dirtySlotHighWater - firstDirtySlot, &m_programParamsF[kGLMFragmentProgram].m_values[firstDirtySlot][0] );
+				GLM_UPLOAD_UNIFORM_RANGE( kGLMFragmentProgram, firstDirtySlot, dirtySlotHighWater - firstDirtySlot, firstDirtySlot );
 
 				GL_BATCH_PERF( m_nTotalPSUniformCalls++; )
 				GL_BATCH_PERF( m_nTotalPSUniformsSet += dirtySlotHighWater - firstDirtySlot; )
@@ -623,6 +774,54 @@ FORCEINLINE void GLMContext::FlushDrawStates( uint nStartIndex, uint nEndIndex, 
 		}
 	}
 
+#ifdef PLATFORM_WEBOS
+	{
+		// diagnostic: /tmp/drawlog = "<material substring or *> [max lines]": every draw of a matching material is
+		// logged to /tmp/drawlog.txt with its depth / stencil / scissor / blend / framebuffer state (polled every 4096
+		// draws; delete the trigger to stop). For comparing two drivers on the same demo frames.
+		static int s_nPoll = 0, s_nLeft = 0;
+		static char s_szMatch[64] = "";
+		extern FILE *g_pWebOSDrawLog;	// also written by the renderer markers (glthread.cpp) and clears (glmgr.cpp)
+		FILE *&s_fLog = g_pWebOSDrawLog;
+		if ( ( ++s_nPoll & 4095 ) == 0 )
+		{
+			FILE *f = fopen( "/tmp/drawlog", "r" );
+			if ( f )
+			{
+				if ( !s_szMatch[0] )
+				{
+					int nMax = 30000;
+					if ( fscanf( f, "%63s %d", s_szMatch, &nMax ) < 1 )
+						V_strncpy( s_szMatch, "*", sizeof( s_szMatch ) );
+					s_nLeft = nMax;
+					s_fLog = fopen( "/tmp/drawlog.txt", "w" );
+					g_nWebOSGpuTL |= 2;	// the renderer's markers (PIX events) go into the log too
+				}
+				fclose( f );
+			}
+			else if ( s_szMatch[0] )
+			{
+				s_szMatch[0] = 0;
+				if ( s_fLog ) fclose( s_fLog );
+				s_fLog = NULL;
+				g_nWebOSGpuTL &= ~2;
+			}
+		}
+		if ( s_fLog && s_nLeft > 0 && ( s_szMatch[0] == '*' || ( g_pWebOSBoundMaterial && V_stristr( g_pWebOSBoundMaterial, s_szMatch ) ) ) )
+		{
+			s_nLeft--;
+			GLDepthTestEnable_t dte; GLDepthFunc_t df; GLDepthMask_t dm; GLStencilTestEnable_t ste; GLStencilFunc_t sf; GLStencilOp_t so;
+			GLStencilWriteMask_t swm; GLScissorEnable_t sce; GLScissorBox_t sb; GLViewportBox_t vb; GLBlendEnable_t be; GLColorMaskSingle_t cm;
+			m_DepthTestEnable.Read( &dte, 0 ); m_DepthFunc.Read( &df, 0 ); m_DepthMask.Read( &dm, 0 );
+			m_StencilTestEnable.Read( &ste, 0 ); m_StencilFunc.Read( &sf, 0 ); m_StencilOp.ReadIndex( &so, 0, 0 ); GLStencilOp_t sob; m_StencilOp.ReadIndex( &sob, 1, 0 ); GLCullFaceEnable_t cfe; m_CullFaceEnable.Read( &cfe, 0 ); m_StencilWriteMask.Read( &swm, 0 );
+			m_ScissorEnable.Read( &sce, 0 ); m_ScissorBox.Read( &sb, 0 ); m_ViewportBox.Read( &vb, 0 ); m_BlendEnable.Read( &be, 0 ); m_ColorMaskSingle.Read( &cm, 0 );
+			fprintf( s_fLog, "%.4f verts %u fbo %u mat %s | depth %d f%x w%d | stencil %d f%x ref %d m%x op %x/%x/%x wm%x | scissor %d %d,%d %dx%d | vp %d,%d %dx%d | blend %d cmask %d%d%d%d | back f%x op %x/%x/%x cull %d\n",
+				Plat_FloatTime(), nEndIndex - nStartIndex + 1, m_drawingFBO ? m_drawingFBO->m_name : 0, g_pWebOSBoundMaterial ? g_pWebOSBoundMaterial : "?",
+				dte.enable, df.func, dm.mask, ste.enable, sf.frontfunc, sf.ref, sf.mask, so.sfail, so.dpfail, so.dppass, swm.mask,
+				sce.enable, sb.x, sb.y, sb.width, sb.height, vb.x, vb.y, vb.width, vb.height, be.enable, cm.r, cm.g, cm.b, cm.a, sf.backfunc, sob.sfail, sob.dpfail, sob.dppass, cfe.enable );
+		}
+	}
+#endif
 	return;
 
 flush_error_exit:

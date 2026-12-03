@@ -250,8 +250,25 @@ void GLMDebugPrintf( const char *pMsg, ... )
 //===============================================================================
 // functions that are dependant on g_pLauncherMgr
 
+#ifdef PLATFORM_WEBOS
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <semaphore.h>
+#include <stdarg.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include "glthread.h"
+#endif
+
 inline bool MakeContextCurrent( PseudoGLContextPtr hContext ) 
 {
+#ifdef PLATFORM_WEBOS
+	// once the GL thread runs, it keeps the context; the engine threads only record calls
+	if ( GLT_Active() && !GLT_OnGLThread() )
+		return true;
+#endif
 	return g_pLauncherMgr->MakeContextCurrent( hContext );
 }
 
@@ -273,9 +290,195 @@ inline void DecrementWindowRefCount()
 {
 	g_pLauncherMgr->DecWindowRefCount();
 }
+#ifdef PLATFORM_WEBOS
+ConVar webos_vsync( "webos_vsync", "1", 0, "Present in step with the display refresh." );
+ConVar webos_frames_ahead( "webos_frames_ahead", "1", 0, "How many frames the engine may queue ahead of the GL thread (1 = least input delay)." );
+// periodic statistics lines are only printed while webos_stats is on (every log line is a write to the log file)
+#define WEBOS_STATPRINTF( ... ) do { if ( g_WebOSTraceVals[5] != 0.0 ) printf( __VA_ARGS__ ); } while ( 0 )
+static volatile int s_nGLTFramesDone = 0;
+static int s_nGLTFramesQueued = 0;
+// the render thread sleeps on this while it waits for the GL thread to finish a frame
+static sem_t s_semGLTFrameDone;
+static volatile int s_nGLTFrameWaiters = 0;
+static struct GLTFrameSemInit_t { GLTFrameSemInit_t() { sem_init( &s_semGLTFrameDone, 0, 0 ); } } s_GLTFrameSemInit;
+#ifndef RUSAGE_THREAD
+#define RUSAGE_THREAD 1
+#endif
+// frame trace helper: preemptions (involuntary context switches) + 0.01 * CPU milliseconds (capped at 99) used by the
+// calling thread since its previous call
+static float WebOS_TraceThreadDelta()
+{
+	static __thread long s_nLastSw = -1;
+	static __thread double s_flLastCpu = 0;
+	struct rusage ru;
+	if ( getrusage( RUSAGE_THREAD, &ru ) != 0 )
+		return 0.0f;
+	struct timespec ts;
+	clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts );
+	const double flCpu = ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+	float fl = 0.0f;
+	if ( s_nLastSw >= 0 )
+	{
+		double flMs = flCpu - s_flLastCpu;
+		if ( flMs > 99.0 ) flMs = 99.0;
+		fl = (float)( ru.ru_nivcsw - s_nLastSw ) + 0.01f * (float)flMs;
+	}
+	s_nLastSw = ru.ru_nivcsw; s_flLastCpu = flCpu;
+	return fl;
+}
+// GL thread: the swap, plus the per-frame bookkeeping that belongs right after it
+static void WebOS_GLTShowPixels( void *p )
+{
+	static double s_flSwap = 0;
+	double flStart = Plat_FloatTime();
+	static int s_nGLTid = 0;
+	if ( !s_nGLTid )
+		s_nGLTid = (int)syscall( SYS_gettid );
+	g_WebOSTraceVals[7] = (double)s_nGLTid;	// the GL thread's id, for the core placement in engine/host.cpp
+	extern void WebOS_GpuTLSwap( int bAfter );
+	WebOS_GpuTLSwap( 0 );
+	g_pLauncherMgr->ShowPixels( (CShowPixelsParams *)p );
+	WebOS_GpuTLSwap( 1 );	// GPU job timeline: frame boundary, drains the driver's job events
+	{
+		// memory profiler texture tally: once per /tmp/memprof trigger (engine/host.cpp removes it after 3 s)
+		static int s_nMPFrame = 0;
+		static bool s_bMPDone = false;
+		if ( ++s_nMPFrame % 30 == 0 )
+		{
+			const bool bTrig = access( "/tmp/memprof", F_OK ) == 0;
+			if ( bTrig && !s_bMPDone )
+			{
+				extern void WebOS_TexDump( const char *pPath );
+				WebOS_TexDump( "/tmp/memprof_tex.out" );
+			}
+			s_bMPDone = bTrig;
+		}
+	}
+	{
+		// lost-frame count at 60 Hz: a swap more than 1.5 refresh periods after the previous one means a frame was
+		// shown twice. Printed every 10 s with webos_stats 1 as "SWAPSTAT".
+		static double s_flWinStart = 0, s_flPrev = 0;
+		static int s_nWinFrames = 0, s_nLate = 0, s_nLateSec = 0, s_nLastLateSec = -1;
+		static double s_flWorst = 0;
+		static long s_nMajLast = 0, s_nMinLast = 0;
+		static int s_nRuTick = 0;
+		const double flNow = Plat_FloatTime();
+		// process page faults for the STALL line. RUSAGE_SELF walks every thread of the process, so it is only sampled
+		// every 8th frame and at a stall, whose line then covers up to 8 frames before the stall as well.
+		const bool bStall = s_flPrev > 0 && flNow - s_flPrev > 0.030;
+		struct rusage ruNow;
+		memset( &ruNow, 0, sizeof( ruNow ) );
+		const bool bSample = bStall || ( ( ++s_nRuTick & 7 ) == 0 );
+		if ( bSample )
+			getrusage( RUSAGE_SELF, &ruNow );
+		if ( s_flPrev > 0 )
+		{
+			const double flGapS = flNow - s_flPrev;
+			if ( flGapS > 0.025 && flGapS < 0.5 )
+			{
+				s_nLate += (int)( flGapS / 0.016667 + 0.5 ) - 1;
+				const int nSec = (int)( flNow - s_flWinStart );
+				if ( nSec != s_nLastLateSec ) { s_nLateSec++; s_nLastLateSec = nSec; }
+			}
+			if ( flGapS < 0.5 && flGapS > s_flWorst )
+				s_flWorst = flGapS;
+			if ( flGapS > 0.030 )	// printed regardless of webos_stats: only written for a late frame
+			{
+				// what the stalled frame waited on: process page faults since the last sample, and with wl_mali
+				// presentation the buffer / fence / frame callback waits
+				printf( "STALL %.1f ms at %.2f: major faults %ld, minor faults %ld, wl_mali waits: free buffer %.1f, fence %.1f, frame callback %.1f ms, queued %.0f\n",
+					flGapS * 1000.0, flNow, ruNow.ru_majflt - s_nMajLast, ruNow.ru_minflt - s_nMinLast,
+					g_flWebOSWLMWait[0], g_flWebOSWLMWait[1], g_flWebOSWLMWait[2], g_flWebOSWLMWait[3] );
+			}
+		}
+		s_flPrev = flNow;
+		if ( bSample )
+		{
+			s_nMajLast = ruNow.ru_majflt;
+			s_nMinLast = ruNow.ru_minflt;
+		}
+		if ( s_flWinStart == 0 )
+			s_flWinStart = flNow;
+		s_nWinFrames++;
+		if ( flNow - s_flWinStart >= 10.0 )
+		{
+			WEBOS_STATPRINTF( "SWAPSTAT %d frames in %.1f s: %d lost (repeated refreshes), %d seconds with a lost frame, worst interval %.1f ms\n",
+				s_nWinFrames, flNow - s_flWinStart, s_nLate, s_nLateSec, s_flWorst * 1000.0 );
+			s_flWinStart = flNow; s_nWinFrames = 0; s_nLate = 0; s_nLateSec = 0; s_nLastLateSec = -1; s_flWorst = 0;
+		}
+	}
+	const double flSwapDone = Plat_FloatTime();
+	s_flSwap += flSwapDone - flStart;
+	extern void WebOS_LumaReadbackAfterSwap();
+	WebOS_LumaReadbackAfterSwap();	// the auto-exposure sampler's read-back, in the GL thread's idle time
+	// trace: swap done time, time inside the swap call, time in the driver's wait for a window buffer since the
+	// previous swap (g_WebOSTraceVals[2])
+	WebOS_TraceRecord( 2, flSwapDone, (float)( ( flSwapDone - flStart ) * 1000.0 ), (float)( g_WebOSTraceVals[2] * 1000.0 ), WebOS_TraceThreadDelta() );
+	g_WebOSTraceVals[2] = 0;
+	__sync_fetch_and_add( &s_nGLTFramesDone, 1 );
+	if ( s_nGLTFrameWaiters )
+		sem_post( &s_semGLTFrameDone );
+	GLT_FrameEnd();
+	static int s_nFrames = 0;
+	if ( ++s_nFrames >= 300 )
+	{
+		WEBOS_STATPRINTF( "GLTHREAD swap %.2f ms/frame\n", (float)( s_flSwap * 1000.0 / s_nFrames ) );
+		s_flSwap = 0;
+		GLT_FrameStats( s_nFrames );
+		s_nFrames = 0;
+	}
+}
+static void WebOS_GLTRelease( void * )
+{
+	g_pLauncherMgr->MakeContextCurrent( NULL );
+}
+static void WebOS_GLTMakeCurrent( void *pCtx )
+{
+	if ( !g_pLauncherMgr->MakeContextCurrent( (PseudoGLContextPtr)pCtx ) )
+		printf( "WEBOS GL thread: could not take the GL context\n" );
+}
+#endif
 inline void ShowPixels( CShowPixelsParams *params )
 {
+#ifdef PLATFORM_WEBOS
+	if ( GLT_Active() && !params->m_onlySyncView )
+	{
+		// the swap runs on the GL thread; let the engine get at most webos_frames_ahead frames ahead of it
+		GLT_PushCallback( &WebOS_GLTShowPixels, params, sizeof( *params ) );
+		s_nGLTFramesQueued++;
+		int nSpins = 0;
+		const int nAhead = webos_frames_ahead.GetInt() > 1 ? webos_frames_ahead.GetInt() : 1;
+		const double flAheadWaitStart = Plat_FloatTime();
+		struct AheadWait_t { double t0; ~AheadWait_t() { g_WebOSTraceVals[1] += Plat_FloatTime() - t0; } } aheadWait = { flAheadWaitStart };	// render thread: waited for the GL thread
+		while ( s_nGLTFramesQueued - s_nGLTFramesDone > nAhead )
+		{
+			if ( ++nSpins > 200 )
+			{
+				// block until the GL thread reports a frame done; the timeout only guards against a lost wake-up
+				__sync_fetch_and_add( &s_nGLTFrameWaiters, 1 );
+				if ( s_nGLTFramesQueued - s_nGLTFramesDone > nAhead )
+				{
+					struct timespec ts;
+					clock_gettime( CLOCK_REALTIME, &ts );
+					ts.tv_nsec += 2000000;
+					if ( ts.tv_nsec >= 1000000000 ) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+					sem_timedwait( &s_semGLTFrameDone, &ts );
+				}
+				__sync_fetch_and_sub( &s_nGLTFrameWaiters, 1 );
+			}
+		}
+		return;
+	}
+#endif
 	g_pLauncherMgr->ShowPixels(params);
+#ifdef PLATFORM_WEBOS
+	// without the GL thread (WEBOS_GL_THREAD=0, or it failed to start) the auto-exposure read-back runs here
+	if ( !params->m_onlySyncView )
+	{
+		extern void WebOS_LumaReadbackAfterSwap();
+		WebOS_LumaReadbackAfterSwap();
+	}
+#endif
 }
 
 inline void DisplayedSize( uint &width, uint &height ) 
@@ -902,8 +1105,270 @@ void GLMContext::RestoreSavedColorMask()
 	m_ColorMaskSingle.Write( &m_SavedColorMask );
 }
 
+#ifdef PLATFORM_WEBOS
+static int s_nStatBlits, s_nStatClears, s_nStatFBOBinds, s_nStatFrames;
+static double s_flStatBlitPixels, s_flStatStart, s_flStatBlitTime;
+static char s_szStatBlitList[768];
+int g_nWebOSStatDraws = 0;
+int g_nWebOSAlphaZeroRef = 0;
+int g_nWebOSAlphaDraws[4];	// draws by [alpha test + 2 * stencil test]
+bool g_bWebOSStatTimes = false;
+double g_flWebOSStatIndices = 0, g_flWebOSStatDrawTime = 0, g_flWebOSStatFlushTime = 0;
+static double s_flStatThreadCpuStart = 0;
+static double WebOS_ThreadCpuTime()
+{
+	struct timespec ts;
+	clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts );
+	return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+static double s_flStatSwapTime = 0;
+static double s_flStatPresentBlit = 0, s_flStatWallStart = 0;
+static int s_nBlitBacktraceFrame = -1;	// touch /tmp/glm_blit_bt: backtrace of every mid-frame blit of one frame
+// touch /tmp/glm_trace: log one frame of framebuffer binds, clears and blits with the draw counts between them
+bool g_bWebOSTrace = false;
+static int s_nTraceDrawMark = 0;
+void WebOS_Trace( const char *fmt, ... )
+{
+	if ( !g_bWebOSTrace )
+		return;
+	int d = g_nWebOSStatDraws - s_nTraceDrawMark;
+	s_nTraceDrawMark = g_nWebOSStatDraws;
+	if ( d )
+		printf( "GLTRACE     %d draws\n", d );
+	va_list ap;
+	va_start( ap, fmt );
+	printf( "GLTRACE " );
+	vprintf( fmt, ap );
+	printf( "\n" );
+	va_end( ap );
+}
+// Tile-based GPU: tell the driver which framebuffer contents are dead, so it neither writes them out at the end of
+// a render pass nor reads them back at the start of the next one. WEBOS_NO_DISCARD=1 turns it off.
+typedef void ( *WebOSInvalidateFn_t )( GLenum, GLsizei, const GLenum * );
+void *VoidFnPtrLookup_GlMgr( const char *fn, bool &okay, const bool bRequired, void *fallback );
+static GLuint s_nWebOSBackFBO = 0;
+static WebOSInvalidateFn_t WebOS_InvalidateFn()
+{
+	static WebOSInvalidateFn_t s_fn = NULL;
+	static bool s_bTried = false;
+	if ( !s_bTried )
+	{
+		s_bTried = true;
+		const char *pOff = getenv( "WEBOS_NO_DISCARD" );
+		if ( !pOff || !atoi( pOff ) )
+		{
+			bool bOkay = true;
+			s_fn = (WebOSInvalidateFn_t)VoidFnPtrLookup_GlMgr( "glInvalidateFramebuffer", bOkay, false, NULL );
+		}
+		printf( "WEBOS framebuffer discard: %s\n", s_fn ? "on" : "off" );
+	}
+	return s_fn;
+}
+// The WebOS_GL_* functions are the client's hooks into this layer (game/client/viewpostprocess.cpp finds them with
+// dlsym). WebOS_GL_HookCaps says which may be used: 0 until the first present of the back buffer, then bit 1 = the
+// hooks are ready, 2 = depth/stencil discard works, 4 = the fused window pass works (it cannot fall back once the
+// client has committed to it).
+static volatile int s_nWebOSHookCaps = 0;
+extern "C" __attribute__(( visibility( "default" ) )) int WebOS_GL_HookCaps()
+{
+	return s_nWebOSHookCaps;
+}
+static GLuint s_nWebOSBoundDrawFBO = 0;
+static void WebOS_InvalidateCb( void *p )
+{
+	static const GLenum att[3] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT, GL_COLOR_ATTACHMENT0 };
+	WebOS_InvalidateFn()( GL_FRAMEBUFFER, *(int *)p ? 3 : 2, att );
+}
+static void WebOS_InvalidateBound( bool bColor )
+{
+	WebOSInvalidateFn_t fn = WebOS_InvalidateFn();
+	if ( !fn )
+		return;
+	int nColor = bColor ? 1 : 0;
+	GLT_PushCallback( &WebOS_InvalidateCb, &nColor, sizeof( nColor ) );
+	WebOS_Trace( "INVALIDATE depth stencil%s", bColor ? " color" : "" );
+}
+// Called by the client (on the render thread) when scene depth is no longer needed this frame.
+extern "C" __attribute__(( visibility( "default" ) )) void WebOS_GL_DiscardDepthStencil()
+{
+	if ( !s_nWebOSBackFBO || !WebOS_InvalidateFn() )
+		return;
+	if ( s_nWebOSBoundDrawFBO == s_nWebOSBackFBO )
+		WebOS_InvalidateBound( false );
+}
+const char *WebOS_FBOLabel( CGLMFBO *fbo )
+{
+	if ( !fbo )
+		return "window";
+	CGLMTex *t = fbo->m_attach[kAttColor0].m_tex;
+	return ( t && t->m_debugLabel ) ? t->m_debugLabel : "(no color label)";
+}
+
+// Window pass. Once the client says the scene is finished (WebOS_GL_WindowPassBegin, called after the bloom
+// texture has been made), the scene is copied into the window right away and every later bind of the back buffer
+// goes to the window instead. The copy and the remaining draws (bloom add, HUD, menus) then share one render pass
+// and Present has nothing left to copy; without it a tiler reloads the frame for one more full-screen pass.
+// The window is the other way up than the render targets: see g_nWebOSWinFlipH. Off with WEBOS_NO_WINPASS=1 and
+// with wl_mali presentation (g_nWebOSWinFBO), whose buffers are the same way up as the render targets.
+int g_nWebOSWinFlipH = 0;
+int g_nWebOSClearsThisFrame = 0;
+static int s_nWebOSDrawsAtPresent = 0;	// g_nWebOSStatDraws at the previous present: equal at the next one = nothing was drawn
+bool g_bWebOSWinPass = false;
+static int s_nWebOSWinH = 0;
+static CGLMTex *s_pWebOSBackTex = NULL;
+static int s_nWebOSBackW = 0, s_nWebOSBackH = 0;
+static int s_nStatWinPasses = 0;
+
+void GLMContext::WebOS_SetWinFlip( bool bFlip )
+{
+	const int h = bFlip ? s_nWebOSWinH : 0;
+	if ( h == g_nWebOSWinFlipH )
+		return;
+	g_nWebOSWinFlipH = h;
+	m_ScissorBox.Flush();
+	m_ViewportBox.Flush();
+	m_CullFrontFace.Flush();
+}
+
+int g_nWebOSWinNoAlpha = 0;
+static bool WebOS_WinPassCapable()
+{
+	static int s_nOn = -1;
+	if ( s_nOn < 0 )
+	{
+		const char *pOff = getenv( "WEBOS_NO_WINPASS" );
+		s_nOn = ( pOff && atoi( pOff ) ) ? 0 : 1;
+		printf( "WEBOS window pass: %s\n", !s_nOn ? "off" : ( g_nWebOSWinFBO ? "off (wl_mali presentation)" : "on" ) );
+	}
+	extern ConVar gl_blitmode;
+	if ( !s_nOn || g_nWebOSWinFBO || !s_pWebOSBackTex || gl_blitmode.GetInt() == 0 )
+		return false;
+	uint W, H;
+	DisplayedSize( W, H );
+	// if the present blit scales, keep the old path
+	return (int)W == s_nWebOSBackW && (int)H == s_nWebOSBackH;
+}
+
+// bFused: the client's next draw is an opaque full-screen quad that reads the scene itself (engine_post), so the
+// scene is not copied here; the window starts cleared with alpha 1 and alpha stays write-protected until Present.
+void GLMContext::WebOS_WindowPassBegin( bool bFused )
+{
+	if ( g_bWebOSWinPass || !WebOS_WinPassCapable() || ( !bFused && !s_nWebOSBackFBO ) )
+		return;
+	uint W, H;
+	DisplayedSize( W, H );
+
+	s_nWebOSWinH = (int)H;
+	g_bWebOSWinPass = true;
+	s_nStatWinPasses++;
+	WebOS_Trace( bFused ? "WINDOW PASS begin (fused: cleared, the post-process quad brings the scene)" : "WINDOW PASS begin (scene -> window, upright)" );
+
+	GLScissorEnable_t oldScissor, noScissor = { false };
+	m_ScissorEnable.Read( &oldScissor, 0 );
+	m_ScissorEnable.Write( &noScissor );
+	SaveColorMaskAndSetToDefault();
+	if ( bFused )
+	{
+		GLClearColor_t oldClear, opaque = { 0.0f, 0.0f, 0.0f, 1.0f };
+		m_ClearColor.Read( &oldClear, 0 );
+		m_ClearColor.Write( &opaque );
+		gGL->glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+		gGL->glClear( GL_COLOR_BUFFER_BIT );
+		m_ClearColor.Write( &oldClear );
+		g_nWebOSWinNoAlpha = 1;
+	}
+	else
+	{
+		// frame trace: how long the GL thread is held up in the first operation on the window (the driver waits there
+		// for the compositor to hand back a window buffer)
+		struct WinWait_t
+		{
+			static void Pre( void * ) { g_WebOSTraceVals[3] = Plat_FloatTime(); }
+			static void Post( void * ) { g_WebOSTraceVals[2] += Plat_FloatTime() - g_WebOSTraceVals[3]; }
+		};
+		gGL->glBindFramebuffer( GL_READ_FRAMEBUFFER, s_nWebOSBackFBO );
+		gGL->glBindFramebuffer( GL_DRAW_FRAMEBUFFER, 0 );
+		GLT_PushCallback( &WinWait_t::Pre, NULL, 0 );
+		gGL->glBlitFramebuffer( 0, 0, W, H, 0, H, W, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST );
+		GLT_PushCallback( &WinWait_t::Post, NULL, 0 );
+	}
+	RestoreSavedColorMask();
+
+	// the window's own depth and stencil start undefined: give the remaining draws a clean one (free on a tiler)
+	GLDepthMask_t oldDepthMask, depthMaskOn = { true };
+	GLStencilWriteMask_t oldStencilMask, stencilMaskAll = { -1 };
+	GLClearDepth_t oldClearDepth, clearDepth = { 1.0f };
+	GLClearStencil_t oldClearStencil, clearStencil = { 0 };
+	m_DepthMask.Read( &oldDepthMask, 0 );
+	m_StencilWriteMask.Read( &oldStencilMask, 0 );
+	m_ClearDepth.Read( &oldClearDepth, 0 );
+	m_ClearStencil.Read( &oldClearStencil, 0 );
+	m_DepthMask.Write( &depthMaskOn );
+	m_StencilWriteMask.Write( &stencilMaskAll );
+	m_ClearDepth.Write( &clearDepth );
+	m_ClearStencil.Write( &clearStencil );
+	gGL->glClear( GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT );
+	m_ClearStencil.Write( &oldClearStencil );
+	m_ClearDepth.Write( &oldClearDepth );
+	m_StencilWriteMask.Write( &oldStencilMask );
+	m_DepthMask.Write( &oldDepthMask );
+	m_ScissorEnable.Write( &oldScissor );
+
+	// put the engine's bindings back; the back buffer now resolves to the window
+	CGLMFBO *pRead = m_boundReadFBO, *pDraw = m_boundDrawFBO;
+	if ( pRead == pDraw )
+		BindFBOToCtx( pDraw, GL_FRAMEBUFFER );
+	else
+	{
+		BindFBOToCtx( pRead, GL_READ_FRAMEBUFFER );
+		BindFBOToCtx( pDraw, GL_DRAW_FRAMEBUFFER );
+	}
+}
+#endif
+
 void GLMContext::Blit2( CGLMTex *srcTex, GLMRect *srcRect, int srcFace, int srcMip, CGLMTex *dstTex, GLMRect *dstRect, int dstFace, int dstMip, uint filter )
 {
+#ifdef PLATFORM_WEBOS
+	extern int g_nGLTTestFlags;
+	if ( dstTex && ( g_nGLTTestFlags & 1 ) )
+		return;
+	if ( dstTex && ( g_nGLTTestFlags & 14 ) && dstTex->m_debugLabel )
+	{
+		if ( ( ( g_nGLTTestFlags & 2 ) && strstr( dstTex->m_debugLabel, "poweroftwo" ) ) || ( ( g_nGLTTestFlags & 4 ) && strstr( dstTex->m_debugLabel, "depthdoubler" ) )
+			|| ( ( g_nGLTTestFlags & 8 ) && strstr( dstTex->m_debugLabel, "fullframefb" ) ) )
+			return;
+	}
+	double flBlitStart = Plat_FloatTime();
+	WebOS_Trace( "BLIT %s [%d,%d-%d,%d] -> %s [%d,%d-%d,%d]", srcTex && srcTex->m_debugLabel ? srcTex->m_debugLabel : "?",
+		srcRect->xmin, srcRect->ymin, srcRect->xmax, srcRect->ymax, dstTex ? ( dstTex->m_debugLabel ? dstTex->m_debugLabel : "?" ) : "WINDOW",
+		dstRect->xmin, dstRect->ymin, dstRect->xmax, dstRect->ymax );
+	if ( dstTex )	// not the present blit
+	{
+		s_nStatBlits++;
+		if ( s_nStatFrames == 150 )	// one sample frame per window
+		{
+			if ( s_nBlitBacktraceFrame < 0 && access( "/tmp/glm_blit_bt", F_OK ) == 0 )
+			{
+				unlink( "/tmp/glm_blit_bt" );
+				s_nBlitBacktraceFrame = m_nCurFrame;
+			}
+			if ( s_nBlitBacktraceFrame == m_nCurFrame )
+			{
+				void *bt[40];
+				int nbt = backtrace( bt, 40 );
+				printf( "BLITBT to %s:\n", dstTex->m_debugLabel ? dstTex->m_debugLabel : "?" );
+				fflush( stdout );
+				backtrace_symbols_fd( bt, nbt, fileno( stdout ) );
+			}
+			size_t n = strlen( s_szStatBlitList );
+			if ( n < sizeof( s_szStatBlitList ) - 96 )
+				snprintf( s_szStatBlitList + n, sizeof( s_szStatBlitList ) - n, " [%s %dx%d]",
+					dstTex->m_debugLabel ? dstTex->m_debugLabel : "?",
+					abs( dstRect->xmax - dstRect->xmin ), abs( dstRect->ymax - dstRect->ymin ) );
+		}
+		s_flStatBlitPixels += (double)abs( dstRect->xmax - dstRect->xmin ) * abs( dstRect->ymax - dstRect->ymin );
+	}
+#endif
 #if GL_TELEMETRY_GPU_ZONES
 	CScopedGLMPIXEvent glmPIXEvent( "Blit2" );
 	g_TelemetryGPUStats.m_nTotalBlit2++;
@@ -1204,6 +1669,10 @@ void GLMContext::Blit2( CGLMTex *srcTex, GLMRect *srcRect, int srcFace, int srcM
 		m_ScissorEnable.Write( &oldsciss );
 	}
 
+#ifdef PLATFORM_WEBOS
+	if ( dstTex )
+		s_flStatBlitTime += Plat_FloatTime() - flBlitStart;
+#endif
 	RestoreSavedColorMask();
 }
 
@@ -1923,6 +2392,20 @@ GLMVertexSetup g_blank_setup;
 
 void GLMContext::Clear( bool color, unsigned long colorValue, bool depth, float depthValue, bool stencil, unsigned int stencilValue, GLScissorBox_t *box )
 {
+#ifdef PLATFORM_WEBOS
+	{
+		extern FILE *g_pWebOSDrawLog;
+		if ( g_pWebOSDrawLog )
+			fprintf( g_pWebOSDrawLog, "%.4f CLEAR fbo %u color %d depth %d stencil %d (value %u) box %d %d,%d %dx%d\n", Plat_FloatTime(), m_drawingFBO ? m_drawingFBO->m_name : 0,
+				color, depth, stencil, stencilValue, box ? 1 : 0, box ? box->x : 0, box ? box->y : 0, box ? box->width : 0, box ? box->height : 0 );
+		s_nStatClears++;
+		WebOS_Trace( "CLEAR%s%s%s %s on %s", color ? " color" : "", depth ? " depth" : "", stencil ? " stencil" : "", box ? "(scissored)" : "(full)", WebOS_FBOLabel( m_drawingFBO ) );
+		// diagnostic (glt_test flag 16384): drop every depth/stencil-only clear after the first one of the frame
+		extern int g_nGLTTestFlags;
+		if ( g_nWebOSClearsThisFrame++ > 0 && ( g_nGLTTestFlags & 16384 ) && !color )
+			return;
+	}
+#endif
 	GLM_FUNC;
 		
 	++m_nBatchCounter;
@@ -2200,10 +2683,247 @@ ConVar glm_literefresh_capslock( "glm_literefresh_capslock", "0" );
 
 extern ConVar gl_blitmode;
 
+#ifdef PLATFORM_WEBOS
+static ConVar webos_luma_sample( "webos_luma_sample", "1", 0, "webOS: sample the frame for auto-exposure (0 = stop sampling, for timing tests; exposure then freezes)" );
+
+#ifndef GL_PIXEL_PACK_BUFFER
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#endif
+#ifndef GL_STREAM_READ
+#define GL_STREAM_READ 0x88E1
+#endif
+#ifndef GL_MAP_READ_BIT
+#define GL_MAP_READ_BIT 0x0001
+#endif
+
+// Pixel samples for the engine's own auto-exposure. The engine builds a luminance histogram of the frame with
+// pixel-counting occlusion queries; GLES only has boolean queries, so the histogram is built on the CPU instead,
+// from a 160x90 grid of point-sampled (not averaged) pixels of the finished scene, read back through a PBO a few
+// frames later. Each sample is stored as a bin number, 256 bins uniform in luminance^(1/1.5), which is the spacing
+// of the engine's histogram buckets (viewpostprocess.cpp, UpdateLuminanceRanges), so the client only has to add
+// bins up. Luminance = Rec.709 weights of linear RGB, as in luminance_compare_ps2x.fxc.
+enum { WEBOS_LUM_W = 160, WEBOS_LUM_H = 90, WEBOS_LUM_N = WEBOS_LUM_W * WEBOS_LUM_H };
+static unsigned char s_WebOSLumBins[WEBOS_LUM_N];
+static int s_nWebOSLumSeq = 0;
+static CThreadFastMutex s_WebOSLumMutex;
+
+// Client side (main thread): histogram of the centre region of the last sampled frame. flRegionX/Y are the
+// engine's mat_exposure_center_region_x/y. Returns the sample's sequence number, 0 = nothing yet. nLastSeq is the
+// number the caller already has: if there is no newer sample it is returned and pHist256 is left alone.
+extern "C" __attribute__(( visibility( "default" ) )) int WebOS_GL_GetLumaHist( int *pHist256, float flRegionX, float flRegionY, int nLastSeq )
+{
+	if ( s_nWebOSLumSeq == nLastSeq )
+		return nLastSeq;
+	memset( pHist256, 0, 256 * sizeof( int ) );
+	int nSkipX = (int)( WEBOS_LUM_W * 0.5f * ( 1.0f - flRegionX ) ), nSkipY = (int)( WEBOS_LUM_H * 0.5f * ( 1.0f - flRegionY ) );
+	nSkipX = clamp( nSkipX, 0, WEBOS_LUM_W / 2 - 1 );
+	nSkipY = clamp( nSkipY, 0, WEBOS_LUM_H / 2 - 1 );
+	AUTO_LOCK( s_WebOSLumMutex );
+	if ( !s_nWebOSLumSeq )
+		return 0;
+	for ( int y = nSkipY; y < WEBOS_LUM_H - nSkipY; y++ )
+	{
+		const unsigned char *p = s_WebOSLumBins + y * WEBOS_LUM_W;
+		for ( int x = nSkipX; x < WEBOS_LUM_W - nSkipX; x++ )
+			pHist256[p[x]]++;
+	}
+	return s_nWebOSLumSeq;
+}
+
+// Sampler: a 160x90 copy of every 6th frame. Schedule (frame phase = frame number modulo 6):
+//   phase 0, inside the frame   the downscale copy is queued (it needs the frame's texture at that moment)
+//   phase 3, after the swap     the read-back into the pixel buffer is requested (the small buffer is long rendered)
+//   phase 5, after the swap     the pixel buffer is mapped, copied, converted and published
+// The map + copy + convert (~1.6 ms) runs after the swap, where the GL thread waits for a window buffer anyway,
+// not inside a frame where it would delay that frame's swap.
+static GLuint s_WebOSLumFboSmall, s_WebOSLumPbo;
+static bool s_bWebOSLumPending, s_bWebOSLumWantRead, s_bWebOSLumWantMap;
+static float s_flWebOSLumLutR[256], s_flWebOSLumLutG[256], s_flWebOSLumLutB[256];
+static unsigned char s_WebOSLumBinLut[4097];
+static double s_flWebOSLumT[3]; static int s_nWebOSLumT;	// timing of the parts: read-back request, map+copy, convert
+
+static void WebOS_LumaMapAndPublish()
+{
+	if ( !s_bWebOSLumPending )
+		return;
+	s_bWebOSLumPending = false;
+	const double flT1 = Plat_FloatTime();
+	gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, s_WebOSLumPbo );
+	const unsigned char *p = (const unsigned char *)gGL->glMapBufferRange( GL_PIXEL_PACK_BUFFER, 0, WEBOS_LUM_N * 4, GL_MAP_READ_BIT );
+	// the mapping is uncached GPU memory: take one bulk copy and work on that, never read it bytewise
+	static uint32 s_Pixels[WEBOS_LUM_N];
+	static unsigned char s_Bins[WEBOS_LUM_N];
+	if ( p )
+		memcpy( s_Pixels, p, sizeof( s_Pixels ) );
+	gGL->glUnmapBuffer( GL_PIXEL_PACK_BUFFER );
+	gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+	const double flT2 = Plat_FloatTime();
+	if ( p )
+	{
+		for ( int i = 0; i < WEBOS_LUM_N; i++ )
+		{
+			const uint32 c = s_Pixels[i];	// little endian: R, G, B, A
+			int l = (int)( s_flWebOSLumLutR[c & 0xFF] + s_flWebOSLumLutG[( c >> 8 ) & 0xFF] + s_flWebOSLumLutB[( c >> 16 ) & 0xFF] );
+			s_Bins[i] = s_WebOSLumBinLut[l > 4096 ? 4096 : l];
+		}
+		AUTO_LOCK( s_WebOSLumMutex );
+		memcpy( s_WebOSLumBins, s_Bins, sizeof( s_WebOSLumBins ) );
+		s_nWebOSLumSeq++;
+		if ( !s_nWebOSLumSeq )
+			s_nWebOSLumSeq = 1;
+	}
+	s_flWebOSLumT[1] += flT2 - flT1; s_flWebOSLumT[2] += Plat_FloatTime() - flT2;
+	if ( ++s_nWebOSLumT >= 100 )
+	{
+		WEBOS_STATPRINTF( "LUMATIME ms per sample: read-back request %.2f, map+copy %.2f, convert %.2f\n", s_flWebOSLumT[0] * 10.0, s_flWebOSLumT[1] * 10.0, s_flWebOSLumT[2] * 10.0 );
+		s_nWebOSLumT = 0; s_flWebOSLumT[0] = s_flWebOSLumT[1] = s_flWebOSLumT[2] = 0;
+	}
+}
+
+// called on the GL thread right after every swap
+void WebOS_LumaReadbackAfterSwap()
+{
+	if ( s_bWebOSLumWantMap )
+	{
+		s_bWebOSLumWantMap = false;
+		WebOS_LumaMapAndPublish();
+	}
+	if ( !s_bWebOSLumWantRead )
+		return;
+	s_bWebOSLumWantRead = false;
+	const double flT0 = Plat_FloatTime();
+	gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, s_WebOSLumPbo );
+	gGL->glBindFramebuffer( GL_READ_FRAMEBUFFER, s_WebOSLumFboSmall );
+	gGL->glReadPixels( 0, 0, WEBOS_LUM_W, WEBOS_LUM_H, GL_RGBA, GL_UNSIGNED_BYTE, NULL );
+	s_bWebOSLumPending = true;
+	gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+	gGL->glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+	s_flWebOSLumT[0] += Plat_FloatTime() - flT0;
+}
+
+static void WebOS_SampleLumaPixels( GLuint srcTex, int w, int h )
+{
+	enum { INTERVAL = 6, READ_PHASE = 3 };
+	static GLuint s_fboSrc, s_rbSmall;
+	static bool s_bCopied;
+	static int s_nFrame;
+
+	const int nPhase = ++s_nFrame % INTERVAL;
+	if ( !webos_luma_sample.GetBool() )
+		return;
+	if ( nPhase == READ_PHASE && s_bCopied && s_WebOSLumFboSmall )
+	{
+		s_bCopied = false;
+		s_bWebOSLumWantRead = true;	// done after this frame's swap
+		return;
+	}
+	if ( nPhase == INTERVAL - 1 )
+	{
+		s_bWebOSLumWantMap = true;	// done after this frame's swap
+		return;
+	}
+	if ( nPhase )
+		return;
+
+	if ( !s_fboSrc )
+	{
+		gGL->glGenFramebuffers( 1, &s_fboSrc );
+		gGL->glGenFramebuffers( 1, &s_WebOSLumFboSmall );
+		gGL->glGenRenderbuffers( 1, &s_rbSmall );
+		gGL->glBindRenderbuffer( GL_RENDERBUFFER, s_rbSmall );
+		gGL->glRenderbufferStorageMultisample( GL_RENDERBUFFER, 0, 0x8C43 /* GL_SRGB8_ALPHA8: the frame is sRGB, and a blit into a linear buffer would hand back decoded values */, WEBOS_LUM_W, WEBOS_LUM_H );
+		gGL->glBindRenderbuffer( GL_RENDERBUFFER, 0 );
+		gGL->glBindFramebuffer( GL_FRAMEBUFFER, s_WebOSLumFboSmall );
+		gGL->glFramebufferRenderbuffer( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s_rbSmall );
+		gGL->glGenBuffers( 1, &s_WebOSLumPbo );
+		gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, s_WebOSLumPbo );
+		gGL->glBufferData( GL_PIXEL_PACK_BUFFER, WEBOS_LUM_N * 4, NULL, GL_STREAM_READ );
+		gGL->glBindBuffer( GL_PIXEL_PACK_BUFFER, 0 );
+		for ( int i = 0; i < 256; i++ )
+		{
+			// exact sRGB decode, as the GPU does when the engine samples the frame with sRGB read
+			const float c = i / 255.0f;
+			const float l = ( c <= 0.04045f ) ? c / 12.92f : powf( ( c + 0.055f ) / 1.055f, 2.4f );
+			s_flWebOSLumLutR[i] = 0.2125f * l * 4096.0f;
+			s_flWebOSLumLutG[i] = 0.7154f * l * 4096.0f;
+			s_flWebOSLumLutB[i] = 0.0721f * l * 4096.0f;
+		}
+		for ( int i = 0; i <= 4096; i++ )
+		{
+			int b = (int)( powf( ( i + 0.5f ) / 4096.0f, 1.0f / 1.5f ) * 256.0f );
+			s_WebOSLumBinLut[i] = (unsigned char)( b > 255 ? 255 : b );
+		}
+	}
+
+	// a read-back that was not picked up after the swap (cannot normally happen) is taken here, before the buffer
+	// it came from is overwritten
+	WebOS_LumaMapAndPublish();
+
+	gGL->glBindFramebuffer( GL_READ_FRAMEBUFFER, s_fboSrc );
+	gGL->glFramebufferTexture2D( GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srcTex, 0 );
+	gGL->glBindFramebuffer( GL_DRAW_FRAMEBUFFER, s_WebOSLumFboSmall );
+	gGL->glBlitFramebuffer( 0, 0, w, h, 0, 0, WEBOS_LUM_W, WEBOS_LUM_H, GL_COLOR_BUFFER_BIT, GL_NEAREST );
+	s_bCopied = true;	// read back READ_PHASE frames from now
+	gGL->glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+}
+#endif
+
 void GLMContext::Present( CGLMTex *tex )
 {
 	GLM_FUNC;
 	
+#ifdef PLATFORM_WEBOS
+	{
+		extern FILE *g_pWebOSDrawLog;
+		if ( g_pWebOSDrawLog )
+			fprintf( g_pWebOSDrawLog, "%.4f PRESENT\n", Plat_FloatTime() );
+	}
+	{
+		// memory diagnostic: touch /tmp/memprof_purge to delete every linked program (the pair cache). The C library's
+		// heap in use is logged before and 180 frames later ("MEMPURGE"); programs are linked again as they are drawn.
+		static int s_nPurgeFrame = 0, s_nPurgeAfter = 0;
+		struct MI2 { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
+		typedef MI2 ( *PFNMI2 )();
+		static PFNMI2 s_pfnMI2 = (PFNMI2)dlsym( RTLD_DEFAULT, "mallinfo2" );
+		if ( s_nPurgeAfter && --s_nPurgeAfter == 0 && s_pfnMI2 )
+		{
+			const MI2 mi = s_pfnMI2();
+			printf( "MEMPURGE after: libc heap in use %d KB, mmapped %d KB\n", (int)( mi.uordblks / 1024 ), (int)( mi.hblkhd / 1024 ) );
+		}
+		if ( ++s_nPurgeFrame % 30 == 0 && access( "/tmp/memprof_purge", F_OK ) == 0 )
+		{
+			unlink( "/tmp/memprof_purge" );
+			int nPairs = 0;
+			for ( int i = 0; i < m_pairCache->m_rows * m_pairCache->m_ways; i++ )
+				if ( m_pairCache->m_entries[i].m_pair ) nPairs++;
+			const MI2 mi = s_pfnMI2 ? s_pfnMI2() : MI2();
+			m_pairCache->Purge();
+			printf( "MEMPURGE before: %d pairs purged; libc heap in use %d KB, mmapped %d KB\n", nPairs, (int)( mi.uordblks / 1024 ), (int)( mi.hblkhd / 1024 ) );
+			s_nPurgeAfter = 180;
+		}
+	}
+	{
+		// Start the GL command thread at the first present: this thread owns the context here.
+		static bool s_bGLTTried = false;
+		if ( !s_bGLTTried )
+		{
+			s_bGLTTried = true;
+			const char *pOpt = getenv( "WEBOS_GL_THREAD" );
+			if ( !pOpt || atoi( pOpt ) )
+			{
+				gGL->glFinish();
+				MakeContextCurrent( NULL );
+				GLT_SetRelease( &WebOS_GLTRelease, NULL );
+				if ( GLT_Start( &WebOS_GLTMakeCurrent, m_ctx ) )
+					ForceFlushStates();	// cached vertex array state is re-sent through the recorder
+				else
+					MakeContextCurrent( m_ctx );
+			}
+			else
+				printf( "WEBOS GL thread: disabled by WEBOS_GL_THREAD\n" );
+		}
+	}
+#endif
 	{
 #if GL_TELEMETRY_GPU_ZONES
 		CScopedGLMPIXEvent glmPIXEvent( "GLMContext::Present" );
@@ -2211,6 +2931,40 @@ void GLMContext::Present( CGLMTex *tex )
 #endif
 
 		ProcessTextureDeletes();
+#ifdef PLATFORM_WEBOS
+		auto ClearAlpha = [&]()
+		{
+			GLColorMaskSingle_t oldMask, alphaOnly = { 0, 0, 0, -1 };
+			GLClearColor_t oldClear, opaque = { 0.0f, 0.0f, 0.0f, 1.0f };
+			GLScissorEnable_t oldScissor, noScissor = { false };
+			m_ColorMaskSingle.Read( &oldMask, 0 );
+			m_ClearColor.Read( &oldClear, 0 );
+			m_ScissorEnable.Read( &oldScissor, 0 );
+			m_ColorMaskSingle.Write( &alphaOnly );
+			m_ClearColor.Write( &opaque );
+			m_ScissorEnable.Write( &noScissor );
+			gGL->glClear( GL_COLOR_BUFFER_BIT );
+			m_ScissorEnable.Write( &oldScissor );
+			m_ClearColor.Write( &oldClear );
+			m_ColorMaskSingle.Write( &oldMask );
+		};
+		bool bAlphaCleared = false;
+		if ( g_nWebOSWinNoAlpha )
+			bAlphaCleared = true;	// fused window pass: alpha has been 1 since the start of the pass
+		else if ( m_boundDrawFBO && m_boundDrawFBO->m_attach[0].m_tex == tex )
+		{
+			ClearAlpha();
+			bAlphaCleared = true;
+		}
+		{
+			static int s_nLogged = -1;
+			if ( s_nLogged != (int)bAlphaCleared )
+			{
+				s_nLogged = bAlphaCleared;
+				printf( "WEBOS present alpha clear: %s\n", bAlphaCleared ? "in-pass (back buffer FBO)" : "fallback (window framebuffer)" );
+			}
+		}
+#endif
 
 		bool newRefreshMode = false;
 		// two ways to go:
@@ -2230,7 +2984,11 @@ void GLMContext::Present( CGLMTex *tex )
 		showparams.m_srcTexName	= tex->m_texName;
 		showparams.m_width		= tex->m_layout->m_key.m_xSize;
 		showparams.m_height		= tex->m_layout->m_key.m_ySize;
+#ifdef PLATFORM_WEBOS
+		showparams.m_vsyncEnable = m_displayParams.m_vsyncEnable = mat_vsync.GetBool() || webos_vsync.GetBool();
+#else
 		showparams.m_vsyncEnable = m_displayParams.m_vsyncEnable = mat_vsync.GetBool();
+#endif
 		showparams.m_fsEnable	= m_displayParams.m_fsEnable;
 		showparams.m_useBlit	= m_caps.m_hasFramebufferBlit;
 
@@ -2281,9 +3039,37 @@ void GLMContext::Present( CGLMTex *tex )
 				// do not ask for LINEAR if blit is unscaled
 				// NULL means targeting GL_BACK.  Blit2 will break it down into two steps if needed, and will handle resolve, scale, flip.
 				bool blitScales	=	(showparams.m_width != static_cast<int>(dstWidth)) || (showparams.m_height != static_cast<int>(dstHeight));
+#ifdef PLATFORM_WEBOS
+				s_pWebOSBackTex = tex;
+				s_nWebOSBackW = showparams.m_width;
+				s_nWebOSBackH = showparams.m_height;
+				if ( g_bWebOSWinPass )
+				{
+					// window pass: the finished frame is already in the window, nothing to copy
+					WebOS_Trace( "PRESENT without blit (window pass)" );
+				}
+				else
+				{
+				// depth and stencil are dead once the frame is finished: do not make Mali write them out
+				s_nWebOSBackFBO = 0;
+				if ( m_drawingFBO && m_drawingFBO->m_attach[kAttColor0].m_tex == tex )
+				{
+					s_nWebOSBackFBO = m_drawingFBO->m_name;
+					// the client's hooks are usable from here on (WebOS_GL_HookCaps)
+					if ( !s_nWebOSHookCaps )
+						s_nWebOSHookCaps = 1 | ( WebOS_InvalidateFn() ? 2 : 0 ) | ( WebOS_WinPassCapable() ? 4 : 0 );
+					BindFBOToCtx( m_drawingFBO, GL_FRAMEBUFFER );
+					WebOS_InvalidateBound( false );
+				}
+				double flPresentBlitStart = Plat_FloatTime();
+#endif
 				Blit2(	tex, &srcRect, 0,0,
 								NULL, &dstRect, 0,0,
 								blitScales ? GL_LINEAR : GL_NEAREST );
+#ifdef PLATFORM_WEBOS
+				s_flStatPresentBlit += Plat_FloatTime() - flPresentBlitStart;
+				}	// !g_bWebOSWinPass
+#endif
 
 				// we set showparams.m_noBlit, and just let CocoaMgr handle the swap (flushbuffer / page flip)
 				showparams.m_noBlit = true;
@@ -2299,12 +3085,71 @@ void GLMContext::Present( CGLMTex *tex )
 				// showparams.m_noBlit is left set to 0.  CocoaMgr does the blit.
 			}
 
+#ifdef PLATFORM_WEBOS
+			// The engine keeps scene depth / bloom factors in the back buffer's alpha channel, and the webOS compositor
+			// blends the app surface by its alpha. sdlmgr asks for a config without alpha; if the window has alpha anyway
+			// and it was not made 1 in the frame's own pass above, clear it here (an extra full-screen pass on a tiler).
+			static GLint s_nAlphaBits = -1;
+			if ( s_nAlphaBits < 0 )
+			{
+				s_nAlphaBits = 0;
+				gGL->glGetIntegerv( GL_ALPHA_BITS, &s_nAlphaBits );
+				printf( "WEBOS back buffer alpha bits: %d\n", (int)s_nAlphaBits );
+			}
+			{
+				struct LumaArgs_t { GLuint nTex; int w, h; } lumaArgs = { tex->m_texName, showparams.m_width, showparams.m_height };
+				struct Local { static void Run( void *p ) { LumaArgs_t *a = (LumaArgs_t *)p; WebOS_SampleLumaPixels( a->nTex, a->w, a->h ); } };
+				GLT_PushCallback( &Local::Run, &lumaArgs, sizeof( lumaArgs ) );
+			}
+			if ( s_nAlphaBits > 0 && !bAlphaCleared )
+				ClearAlpha();
+			double flSwapStart = Plat_FloatTime();
+			extern int g_nGLTTestFlags;
+			static int s_nPresentSkip = 0;
+			// g_WebOSTraceVals[4] != 0: an in-game level load is running and the last game frame is to stay on screen
+			// (engine/gl_screen.cpp sets it); nothing is swapped then, whoever asked for the present
+			static int s_nLoadPresents = 0;
+			if ( g_WebOSTraceVals[4] != 0 )
+			{
+				if ( s_nLoadPresents++ < 6 )
+					printf( "LOADFRAME present withheld during a level load (%d)\n", s_nLoadPresents );
+			}
+			// A present of a frame in which nothing was drawn or cleared: the engine does this while loading and expects
+			// the previous picture to stay (a copying swap on Direct3D). Here the back buffer does not survive a swap
+			// (it would show black), so such a frame is not swapped.
+			else if ( g_nWebOSClearsThisFrame == 0 && g_nWebOSStatDraws == s_nWebOSDrawsAtPresent )
+			{
+				static int s_nEmptyPresents = 0;
+				if ( s_nEmptyPresents++ < 4 )
+					printf( "LOADFRAME present of an empty frame not swapped (%d)\n", s_nEmptyPresents );
+			}
+			else if ( !( g_nGLTTestFlags & 16 ) || ( ++s_nPresentSkip & 1 ) )	// diagnostic: show every second frame, lifts the 60 fps cap
+				ShowPixels(&showparams);
+			s_flStatSwapTime += Plat_FloatTime() - flSwapStart;
+#else
 			ShowPixels(&showparams);
+#endif
 		}
 
+#ifdef PLATFORM_WEBOS
+		g_bWebOSWinPass = false;	// from here on the back buffer is the texture again
+		g_nWebOSClearsThisFrame = 0;
+		s_nWebOSDrawsAtPresent = g_nWebOSStatDraws;
+		if ( g_nWebOSWinNoAlpha )
+		{
+			g_nWebOSWinNoAlpha = 0;
+			m_ColorMaskSingle.Flush();
+		}
+#endif
 		//	put the original FB back in place (both read and draw)
 		// this bind will hit both read and draw bindings
 		BindFBOToCtx( m_drawingFBO, GL_FRAMEBUFFER );
+#ifdef PLATFORM_WEBOS
+		// the frame has been copied to the window: the next frame must not make Mali reload the old picture
+		// (the engine clears only depth, so the driver would read the whole colour buffer back every frame)
+		if ( s_nWebOSBackFBO && m_drawingFBO && m_drawingFBO->m_name == s_nWebOSBackFBO )
+			WebOS_InvalidateBound( true );
+#endif
 
 		// put em back !!
 		m_ScissorEnable.Flush();	
@@ -2313,6 +3158,55 @@ void GLMContext::Present( CGLMTex *tex )
 	}
 
 	m_nCurFrame++;
+#ifdef PLATFORM_WEBOS
+	if ( g_bWebOSTrace )
+	{
+		WebOS_Trace( "=== frame end" );
+		g_bWebOSTrace = false;
+	}
+	else if ( s_nStatFrames == 100 && access( "/tmp/glm_trace", F_OK ) == 0 )
+	{
+		unlink( "/tmp/glm_trace" );
+		s_nTraceDrawMark = g_nWebOSStatDraws;
+		g_bWebOSTrace = true;
+		printf( "GLTRACE === frame start\n" );
+	}
+	if ( ++s_nStatFrames >= 300 )
+	{
+		double flNow = Plat_FloatTime();
+		float f = 1.0f / s_nStatFrames;
+		WEBOS_STATPRINTF( "GLSTATS %.1f fps, per frame: %.1f blits (%.2f Mpix), %.1f clears, %.1f fbo binds, %.2f ms in blits\n",
+			s_flStatStart > 0 ? s_nStatFrames / ( flNow - s_flStatStart ) : 0.0, s_nStatBlits * f,
+			(float)( s_flStatBlitPixels * f / 1e6 ), s_nStatClears * f, s_nStatFBOBinds * f, (float)( s_flStatBlitTime * f * 1000.0 ) );
+		s_nStatBlits = s_nStatClears = s_nStatFBOBinds = s_nStatFrames = 0;
+		s_flStatBlitPixels = 0;
+		s_flStatBlitTime = 0;
+		double flCpuNow = WebOS_ThreadCpuTime();
+		WEBOS_STATPRINTF( "GLSTATS draws: %.0f per frame, %.0f k indices, %.2f ms in draw calls, %.2f ms in state flush, %.2f ms in swap, render thread cpu %.2f ms/frame\n",
+			g_nWebOSStatDraws * f, (float)( g_flWebOSStatIndices * f / 1000.0 ), (float)( g_flWebOSStatDrawTime * f * 1000.0 ),
+			(float)( g_flWebOSStatFlushTime * f * 1000.0 ), (float)( s_flStatSwapTime * f * 1000.0 ), (float)( ( flCpuNow - s_flStatThreadCpuStart ) * f * 1000.0 ) );
+		double flWallNow = Plat_FloatTime();
+		WEBOS_STATPRINTF( "GLSTATS wall: %.2f ms/frame on the render thread clock, %.2f ms in present blit\n",
+			(float)( ( flWallNow - s_flStatWallStart ) * f * 1000.0 ), (float)( s_flStatPresentBlit * f * 1000.0 ) );
+		s_flStatWallStart = flWallNow;
+		s_flStatPresentBlit = 0;
+		s_flStatThreadCpuStart = flCpuNow;
+		g_flWebOSStatFlushTime = 0;
+		g_nWebOSStatDraws = 0;
+		s_nWebOSDrawsAtPresent = 0;
+		g_flWebOSStatIndices = g_flWebOSStatDrawTime = s_flStatSwapTime = 0;
+		WEBOS_STATPRINTF( "GLSTATS alpha test: draws per frame without/with alpha test %.1f / %.1f, in stencilled views %.1f / %.1f, alpha-tested with zero reference %.1f\n",
+			g_nWebOSAlphaDraws[0] * f, g_nWebOSAlphaDraws[1] * f, g_nWebOSAlphaDraws[2] * f, g_nWebOSAlphaDraws[3] * f, g_nWebOSAlphaZeroRef * f );
+		g_nWebOSAlphaZeroRef = 0;
+		g_nWebOSAlphaDraws[0] = g_nWebOSAlphaDraws[1] = g_nWebOSAlphaDraws[2] = g_nWebOSAlphaDraws[3] = 0;
+		g_bWebOSStatTimes = ( access( "/tmp/glm_times", F_OK ) == 0 );
+		WEBOS_STATPRINTF( "GLSTATS window pass: %.2f per frame\n", s_nStatWinPasses * f );
+		s_nStatWinPasses = 0;
+		WEBOS_STATPRINTF( "GLSTATS blits:%s\n", s_szStatBlitList );
+		s_szStatBlitList[0] = 0;
+		s_flStatStart = flNow;
+	}
+#endif
 
 #if GL_BATCH_PERF_ANALYSIS
 	tmMessage( TELEMETRY_LEVEL2, TMMF_ICON_EXCLAMATION, "VS Uniform Calls: %u, VS Uniforms: %u|VS Uniform Bone Calls: %u, VS Bone Uniforms: %u|PS Uniform Calls: %u, PS Uniforms: %u", m_nTotalVSUniformCalls, m_nTotalVSUniformsSet, m_nTotalVSUniformBoneCalls, m_nTotalVSUniformsBoneSet, m_nTotalPSUniformCalls, m_nTotalPSUniformsSet );
@@ -2726,10 +3620,27 @@ GLMContext::GLMContext( IDirect3DDevice9 *pDevice, GLMDisplayParams *params )
 
 void GLMContext::Reset()
 {
+#ifdef PLATFORM_WEBOS
+	// the back buffer may be made again: forget it until the next present sees it (window pass, depth discard)
+	s_pWebOSBackTex = NULL;
+	s_nWebOSBackFBO = 0;
+	s_nWebOSBackW = s_nWebOSBackH = 0;
+#endif
 }
 
 GLMContext::~GLMContext	()
 {
+#ifdef PLATFORM_WEBOS
+	// write the program cache directory while the filesystem is still up (the exit handler is only the fallback)
+	extern void WebOS_PackFlush();
+	WebOS_PackFlush();
+	// shutting down: take the context back from the GL thread and finish on this one
+	if ( GLT_Active() )
+	{
+		GLT_Stop();
+		MakeContextCurrent( m_ctx );
+	}
+#endif
 	if (m_debugFontTex)
 	{
 		DelTex( m_debugFontTex );
@@ -2803,6 +3714,10 @@ void GLMContext::BindTexToTMU( CGLMTex *pTex, int tmu )
 
 void GLMContext::BindFBOToCtx( CGLMFBO *fbo, GLenum bindPoint )
 {
+#ifdef PLATFORM_WEBOS
+	s_nStatFBOBinds++;
+	WebOS_Trace( "  bind %s fbo %d (%s)", bindPoint == GL_FRAMEBUFFER ? "RW" : ( bindPoint == GL_READ_FRAMEBUFFER ? "R " : "W " ), fbo ? (int)fbo->m_name : 0, WebOS_FBOLabel( fbo ) );
+#endif
 #if GLMDEBUG
 	GLM_FUNC;
 #endif
@@ -2810,6 +3725,27 @@ void GLMContext::BindFBOToCtx( CGLMFBO *fbo, GLenum bindPoint )
 
 	CheckCurrent();
 
+#ifdef PLATFORM_WEBOS
+	{
+		GLuint nName = fbo ? fbo->m_name : 0;
+		// window pass: the back buffer stands for the window surface until Present
+		// (FBOs that only serve as the source of a copy keep reading the texture)
+		const bool bWindow = g_bWebOSWinPass && fbo && s_pWebOSBackTex && fbo->m_attach[kAttColor0].m_tex == s_pWebOSBackTex
+			&& ( bindPoint != GL_READ_FRAMEBUFFER || fbo->m_name == s_nWebOSBackFBO );
+		if ( bWindow )
+			nName = 0;
+		gGL->glBindFramebuffer( bindPoint, nName );
+		if ( bindPoint != GL_DRAW_FRAMEBUFFER )
+			m_boundReadFBO = fbo;
+		if ( bindPoint != GL_READ_FRAMEBUFFER )
+		{
+			m_boundDrawFBO = fbo;
+			s_nWebOSBoundDrawFBO = nName;
+			WebOS_SetWinFlip( bWindow );
+		}
+		return;
+	}
+#endif
 	if ( bindPoint == GL_FRAMEBUFFER )
 	{
 		gGL->glBindFramebuffer( GL_FRAMEBUFFER, fbo ? fbo->m_name : 0 );
@@ -5003,7 +5939,7 @@ void GLMContext::DrawRangeElementsNonInline( GLenum mode, GLuint start, GLuint e
 
 	if ( m_pBoundPair )
 	{
-		gGL->glDrawRangeElementsBaseVertex( mode, start, end, count, type, indicesActual, baseVertex );
+		GLM_DRAW_RANGE_ELEMENTS_BV( mode, start, end, count, type, indicesActual, baseVertex );
 
 #if GLMDEBUG
 		if ( m_slowCheckEnable )

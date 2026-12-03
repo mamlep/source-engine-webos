@@ -42,6 +42,9 @@ extern void V_RenderVGuiOnly( void );
 
 bool		scr_initialized;		// ready to draw
 bool		scr_disabled_for_loading;
+#ifdef PLATFORM_WEBOS
+bool		g_bWebOSKeepFrameThisLoad = false;	// this load started in-game: its empty loading frames are not presented
+#endif
 bool		scr_drawloading;
 int			scr_nextdrawtick;		// A hack to let things settle on reload/reconnect
 
@@ -101,10 +104,29 @@ void SCR_BeginLoadingPlaque( void )
 		host_framecount++;
 		g_ClientGlobalVariables.framecount = host_framecount;
 		// Ensure the screen is painted to reflect the loading state
+#ifdef PLATFORM_WEBOS
+		// In an in-game load these two frames are empty (black) and are not drawn; the last game frame stays on screen
+		// (Shader_SwapBuffers). With the game UI up (load from the menu) they are drawn as before.
+		static ConVarRef webos_load_keep_frame( "webos_load_keep_frame" );
+		const bool bKeepFrame = webos_load_keep_frame.IsValid() && webos_load_keep_frame.GetBool() && !EngineVGui()->IsGameUIVisible();
+		g_bWebOSKeepFrameThisLoad = bKeepFrame;	// the game UI reports itself visible later in the load: decide once, here
+		g_WebOSTraceVals[4] = bKeepFrame ? 1.0 : 0.0;	// read by the GL layer (glmgr.cpp): no swaps until the load ends
+		printf( "LOADFRAME load begins, keep last frame: %d\n", (int)bKeepFrame );
+		if ( !bKeepFrame )
+		{
+#endif
 		SCR_UpdateScreen();
 		host_framecount++;
 		g_ClientGlobalVariables.framecount = host_framecount;
 		SCR_UpdateScreen();
+#ifdef PLATFORM_WEBOS
+		}
+		else
+		{
+			host_framecount++;	// as the skipped code would have left it
+			g_ClientGlobalVariables.framecount = host_framecount;
+		}
+#endif
 
 		g_ClientGlobalVariables.frametime = cl.GetFrameTime();
 
@@ -134,6 +156,14 @@ void SCR_EndLoadingPlaque( void )
 	g_pMatchmaking->OnLevelLoadingFinished();
 
 	scr_disabled_for_loading = false;
+#ifdef PLATFORM_WEBOS
+	g_bWebOSKeepFrameThisLoad = false;
+	if ( g_WebOSTraceVals[4] != 0 )
+		printf( "LOADFRAME load ended\n" );
+	if ( cl.m_szLevelBaseName[0] )
+		__atomic_add_fetch( &g_nWebOSPrelinkSeq, 1, __ATOMIC_RELEASE );	// a level load ended (togl writes its program cache directory)
+	g_WebOSTraceVals[4] = 0.0;
+#endif
 	scr_drawloading = false;
 }
 
@@ -211,6 +241,10 @@ inline void SCR_ShowVCRPlaybackAmount()
 //-----------------------------------------------------------------------------
 void SCR_UpdateScreen( void )
 {
+#ifdef PLATFORM_WEBOS
+	if ( !scr_drawloading )
+		g_WebOSTraceVals[4] = 0.0;	// safety: never keep presents withheld once no load is running
+#endif
 	tmZone( TELEMETRY_LEVEL0, TMZF_NONE, "%s", __FUNCTION__ );
 
 	R_StudioCheckReinitLightingCache();
@@ -314,3 +348,17 @@ void SCR_UpdateScreen( void )
 	}
 }
 
+
+#ifdef PLATFORM_WEBOS
+// for Shader_SwapBuffers: the client is fully in a level (there is a world to draw)
+bool WebOS_ClientInLevel()
+{
+	return cl.IsActive();
+}
+
+// for Shader_SwapBuffers: the last seconds of a load, connected but not active; frames have no world (black)
+bool WebOS_ClientConnectedNotActive()
+{
+	return cl.IsConnected() && !cl.IsActive();
+}
+#endif

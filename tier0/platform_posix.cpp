@@ -1080,3 +1080,171 @@ void DumpMemorySummary( void )
 #include "tier0/memdbgoff.h"
 
 
+
+#ifdef PLATFORM_WEBOS
+#include <pthread.h>
+
+double g_WebOSTraceVals[8];
+volatile int g_nWebOSPrelinkSeq;
+volatile int g_nWebOSPortalViews;
+volatile int g_nWebOSWarmDone;
+volatile int g_nWebOSGpuTL;
+volatile unsigned int g_nWebOSWinFBO;
+volatile float g_flWebOSWLMWait[4];
+volatile float g_flWebOSPresentPacing[2];
+const char *( *g_pfnWebOSCreateVideoWindow )( int nVideoW, int nVideoH );
+void ( *g_pfnWebOSDestroyVideoWindow )( const char *pWindowId );
+const char *volatile g_pWebOSBoundMaterial;
+
+enum { WEBOS_TRACE_RING = 4096, WEBOS_TRACE_STREAMS = 6 };	// 4096: a whole demo playback (~68 s at 60 fps)
+static struct { double t; float a, b, c; } s_WebOSTrace[WEBOS_TRACE_STREAMS][WEBOS_TRACE_RING];
+static volatile unsigned int s_nWebOSTrace[WEBOS_TRACE_STREAMS];
+void WebOS_TraceRecord( int nStream, double t, float a, float b, float c )
+{
+	// one writer per stream
+	const unsigned int i = s_nWebOSTrace[nStream] & ( WEBOS_TRACE_RING - 1 );
+	s_WebOSTrace[nStream][i].t = t; s_WebOSTrace[nStream][i].a = a; s_WebOSTrace[nStream][i].b = b; s_WebOSTrace[nStream][i].c = c;
+	s_nWebOSTrace[nStream]++;
+}
+void WebOS_TraceDump( int nFrames )
+{
+	// pos = player eye x y z, view = pitch yaw, misc = client game time (s), portal views, engine frame step (ms)
+	static const char *s_pNames[WEBOS_TRACE_STREAMS] = { "main", "render", "gl", "pos", "view", "misc" };
+	// one memory-backed file written in one go: printing this many lines to the log stalls the game
+	FILE *f = fopen( "/tmp/ftrace2.out", "w" );
+	if ( !f )
+		return;
+	for ( int s = 0; s < WEBOS_TRACE_STREAMS; s++ )
+	{
+		const unsigned int nEnd = s_nWebOSTrace[s];
+		const unsigned int n = nEnd < (unsigned int)nFrames ? nEnd : (unsigned int)nFrames;
+		for ( unsigned int k = nEnd - n; k != nEnd; k++ )
+		{
+			const unsigned int i = k & ( WEBOS_TRACE_RING - 1 );
+			fprintf( f, "FTRACE2 %s %.5f %.5f %.3f %.4f\n", s_pNames[s], s_WebOSTrace[s][i].t, s_WebOSTrace[s][i].a, s_WebOSTrace[s][i].b, s_WebOSTrace[s][i].c );
+		}
+	}
+	fprintf( f, "FTRACE2 slot %.6f\n", g_flWebOSPresentPacing[0] );	// flip slot (s)
+	fprintf( f, "FTRACE2 end\n" );
+	fclose( f );
+}
+
+// hitch attribution (see platform.h). Counters are added from any thread; the file-name ring is overwritten freely
+// (a name torn by a concurrent write only garbles one diagnostic line).
+static volatile int s_nWebOSHitch[WEBOS_HITCH_COUNTERS];
+enum { WEBOS_HITCH_FILES = 32 };
+static struct { double t; char sz[72]; } s_WebOSHitchFiles[WEBOS_HITCH_FILES];
+static volatile unsigned int s_nWebOSHitchFile;
+void WebOS_HitchAdd( int nCounter, int nAmount )
+{
+	__atomic_fetch_add( &s_nWebOSHitch[nCounter], nAmount, __ATOMIC_RELAXED );
+}
+void WebOS_HitchNoteFile( const char *pName )
+{
+	if ( !pName )
+		return;
+	__atomic_fetch_add( &s_nWebOSHitch[WEBOS_HITCH_OPENS], 1, __ATOMIC_RELAXED );
+	const unsigned int i = __atomic_fetch_add( &s_nWebOSHitchFile, 1, __ATOMIC_RELAXED ) & ( WEBOS_HITCH_FILES - 1 );
+	const size_t n = strlen( pName );
+	const char *p = n >= sizeof( s_WebOSHitchFiles[i].sz ) ? pName + n - ( sizeof( s_WebOSHitchFiles[i].sz ) - 1 ) : pName;	// keep the tail
+	s_WebOSHitchFiles[i].t = Plat_FloatTime();
+	strncpy( s_WebOSHitchFiles[i].sz, p, sizeof( s_WebOSHitchFiles[i].sz ) - 1 );
+	s_WebOSHitchFiles[i].sz[sizeof( s_WebOSHitchFiles[i].sz ) - 1] = 0;
+}
+static void WebOS_HitchPrintThreads( double flFrameStart, double flFrameEnd )
+{
+	// main, render and GL streams: every record from 50 ms before the slow frame to its end, as "t:a/b" (t in ms
+	// from the frame start). main: a = frame interval, b = waited for the render thread; render: a = frame work,
+	// b = waited for the GL thread; gl: a = swap-to-swap, b = time in GL calls (all ms).
+	static const char *s_pNames[3] = { "main", "render", "gl" };
+	for ( int s = 0; s < 3; s++ )
+	{
+		char szLine[600];
+		int n = snprintf( szLine, sizeof( szLine ), "HITCHTHR %s:", s_pNames[s] );
+		const unsigned int nEnd = s_nWebOSTrace[s];
+		const unsigned int nCount = nEnd < 64u ? nEnd : 64u;
+		for ( unsigned int k = nEnd - nCount; k != nEnd && n < (int)sizeof( szLine ) - 40; k++ )
+		{
+			const unsigned int i = k & ( WEBOS_TRACE_RING - 1 );
+			const double t = s_WebOSTrace[s][i].t;
+			if ( t < flFrameStart - 0.05 || t > flFrameEnd + 0.001 )
+				continue;
+			n += snprintf( szLine + n, sizeof( szLine ) - n, " %+.0f:%.1f/%.1f", ( t - flFrameStart ) * 1000.0, s_WebOSTrace[s][i].a, s_WebOSTrace[s][i].b );
+		}
+		printf( "%s\n", szLine );
+	}
+}
+void WebOS_HitchReport( double flFrameStart, double flFrameEnd )
+{
+	// the counters cover everything since the previous call, so host.cpp calls this every frame; a normal frame
+	// (flFrameEnd <= flFrameStart) only resets them
+	int v[WEBOS_HITCH_COUNTERS];
+	for ( int k = 0; k < WEBOS_HITCH_COUNTERS; k++ )
+		v[k] = __atomic_exchange_n( &s_nWebOSHitch[k], 0, __ATOMIC_RELAXED );
+	if ( flFrameEnd <= flFrameStart )
+		return;
+	printf( "HITCHWHY %.0f ms at %.1f: pair setup %.1f ms, links %d (%.1f ms), shader creates %d (%.1f ms), tex upload %d KB, opens %d, read %d KB, main-thread file time %.1f ms\n",
+		( flFrameEnd - flFrameStart ) * 1000.0, flFrameEnd, v[WEBOS_HITCH_PAIR_US] / 1000.0, v[WEBOS_HITCH_LINKS], v[WEBOS_HITCH_LINK_US] / 1000.0,
+		v[WEBOS_HITCH_SHADER_CREATES], v[WEBOS_HITCH_SHADER_CREATE_US] / 1000.0,
+		v[WEBOS_HITCH_TEXUP_KB], v[WEBOS_HITCH_OPENS], v[WEBOS_HITCH_READ_KB], v[WEBOS_HITCH_FS_MAIN_US] / 1000.0 );
+	WebOS_HitchPrintThreads( flFrameStart, flFrameEnd );
+	const unsigned int nEnd = s_nWebOSHitchFile;
+	for ( unsigned int k = nEnd - ( nEnd < WEBOS_HITCH_FILES ? nEnd : WEBOS_HITCH_FILES ); k != nEnd; k++ )
+	{
+		const unsigned int i = k & ( WEBOS_HITCH_FILES - 1 );
+		if ( s_WebOSHitchFiles[i].t >= flFrameStart - 0.05 && s_WebOSHitchFiles[i].t <= flFrameEnd )
+			printf( "HITCHFILE %+.0f ms %s\n", ( s_WebOSHitchFiles[i].t - flFrameStart ) * 1000.0, s_WebOSHitchFiles[i].sz );
+	}
+}
+
+// phase timers (see platform.h): only cost anything while g_bWebOSPhases is set
+bool g_bWebOSPhases = false;
+enum { WEBOS_PHASES = 96 };
+static struct { const char *pName; double flTime; int nCalls; } s_WebOSPhases[WEBOS_PHASES];
+static int s_nWebOSPhases = 0;
+static pthread_mutex_t s_WebOSPhaseMutex = PTHREAD_MUTEX_INITIALIZER;
+struct WebOSPhaseLock_t { WebOSPhaseLock_t() { pthread_mutex_lock( &s_WebOSPhaseMutex ); } ~WebOSPhaseLock_t() { pthread_mutex_unlock( &s_WebOSPhaseMutex ); } };
+void WebOS_PhaseAdd( const char *pName, double flSeconds )
+{
+	WebOSPhaseLock_t lock;
+	// match by pointer first (the usual string literal), then by text
+	int i;
+	for ( i = 0; i < s_nWebOSPhases; i++ )
+	{
+		if ( s_WebOSPhases[i].pName == pName )
+			break;
+	}
+	if ( i == s_nWebOSPhases )
+	{
+		for ( i = 0; i < s_nWebOSPhases; i++ )
+		{
+			if ( !strcmp( s_WebOSPhases[i].pName, pName ) )
+				break;
+		}
+		if ( i == s_nWebOSPhases )
+		{
+			if ( s_nWebOSPhases == WEBOS_PHASES )
+				return;
+			s_WebOSPhases[i].pName = pName; s_WebOSPhases[i].flTime = 0; s_WebOSPhases[i].nCalls = 0;
+			s_nWebOSPhases++;
+		}
+	}
+	s_WebOSPhases[i].flTime += flSeconds;
+	s_WebOSPhases[i].nCalls++;
+}
+void WebOS_PhaseReport( int nFrames )
+{
+	// prints the window that just ended (if timing was on), resets, and re-reads /tmp/phases (host.cpp polls it)
+	WebOSPhaseLock_t lock;
+	if ( g_bWebOSPhases && nFrames > 0 )
+	{
+		for ( int i = 0; i < s_nWebOSPhases; i++ )
+		{
+			if ( s_WebOSPhases[i].nCalls )
+				printf( "PHASE %-34s %7.3f ms/frame %7.2f calls/frame\n", s_WebOSPhases[i].pName, s_WebOSPhases[i].flTime * 1000.0 / nFrames, (double)s_WebOSPhases[i].nCalls / nFrames );
+			s_WebOSPhases[i].flTime = 0; s_WebOSPhases[i].nCalls = 0;
+		}
+	}
+	g_bWebOSPhases = ( access( "/tmp/phases", F_OK ) == 0 );
+}
+#endif // PLATFORM_WEBOS

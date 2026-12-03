@@ -6079,6 +6079,7 @@ void C_BaseAnimating::RemoveFromClientSideAnimationList()
 // static method
 void C_BaseAnimating::UpdateClientSideAnimations()
 {
+	WEBOS_PHASE( "cl UpdateClientSideAnimations" );
 	VPROF_BUDGET( "UpdateClientSideAnimations", VPROF_BUDGETGROUP_CLIENT_ANIMATION );
 
 	int c = g_ClientSideAnimationList.Count();

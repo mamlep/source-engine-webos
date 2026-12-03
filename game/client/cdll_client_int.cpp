@@ -1261,6 +1261,7 @@ void CHLClient::HudProcessInput( bool bActive )
 //-----------------------------------------------------------------------------
 void CHLClient::HudUpdate( bool bActive )
 {
+	WEBOS_PHASE( "cl HudUpdate" );
 	float frametime = gpGlobals->frametime;
 
 #if defined( TF_CLIENT_DLL )
@@ -1966,6 +1967,7 @@ bool CHLClient::DispatchUserMessage( int msg_type, bf_read &msg_data )
 
 void SimulateEntities()
 {
+	WEBOS_PHASE( "cl SimulateEntities" );
 	VPROF_BUDGET("Client SimulateEntities", VPROF_BUDGETGROUP_CLIENT_SIM);
 
 	// Service timer events (think functions).
@@ -2017,6 +2019,7 @@ void ClearDataChangedEvent( int iStoredEvent )
 
 void ProcessOnDataChangedEvents()
 {
+	WEBOS_PHASE( "cl OnDataChanged" );
 	VPROF_("ProcessOnDataChangedEvents", 1, VPROF_BUDGETGROUP_CLIENT_SIM, false, BUDGETFLAG_CLIENT);
 	FOR_EACH_LL( g_DataChangedEvents, i )
 	{
@@ -2103,6 +2106,7 @@ void UpdatePVSNotifiers()
 
 void OnRenderStart()
 {
+	WEBOS_PHASE( "cl OnRenderStart" );
 	VPROF( "OnRenderStart" );
 	MDLCACHE_CRITICAL_SECTION();
 	MDLCACHE_COARSE_LOCK();

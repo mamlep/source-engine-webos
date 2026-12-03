@@ -29,6 +29,7 @@ public:
 	//Stencil-based drawing helpers, these are ONLY used in stencil drawing mode
 	//----------------------------------------------------------------------------
 	virtual void	DrawPreStencilMask( void ) { }; //Do whatever drawing you need before cutting the stencil hole
+	virtual void	DrawEarlyZMask( const Vector &vCameraOrigin ) { }; //Depth-only, strictly inside the hole, before the world (see CPortalRender::DrawEarlyZPortals)
 	virtual void	DrawStencilMask( void ) { }; //Draw to wherever you should see through the portal. The mask will later be filled with the portal view.
 	virtual void	DrawPostStencilFixes( void ) { }; //After done drawing to the portal mask, we need to fix the depth buffer as well as fog. So draw your mesh again, writing to z and with the fog color alpha'd in by distance
    
@@ -197,6 +198,7 @@ public:
 
 	// return value indicates that something was done, and render lists should be rebuilt afterwards
 	bool DrawPortalsUsingStencils( CViewRender *pViewRender ); 
+	void DrawEarlyZPortals( CViewRender *pViewRender, int iViewDrawFlags );
 	
 	void DrawPortalsToTextures( CViewRender *pViewRender, const CViewSetup &cameraView ); //updates portal textures
 	void OverlayPortalRenderTargets( float w, float h );

@@ -2007,6 +2007,7 @@ void ClientDLL_ProcessInput( void )
 //-----------------------------------------------------------------------------
 void ClientDLL_FrameStageNotify( ClientFrameStage_t frameStage )
 {
+	WEBOS_PHASE( "FrameStageNotify" );
 	if ( !g_ClientDLL )
 		return;
 

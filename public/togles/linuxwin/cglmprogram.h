@@ -159,6 +159,9 @@ public:
 	
 	char					*m_text;				// copy of text passed into constructor.  Can change if editable shaders is enabled.
 													// note - it can contain multiple flavors, so use CGLMTextSectioner to scan it and locate them
+#ifdef PLATFORM_WEBOS
+	signed char				m_nWebOSReadsPc12;		// cached WebOS_FragReadsPc12 answer: -1 unknown, else 0 / 1
+#endif
 #if GLMDEBUG
 	CGLMEditableTextItem	*m_editable;			// editable text item for debugging
 #endif	
@@ -231,15 +234,27 @@ public:
 
 	FORCEINLINE void UpdateScreenUniform( uint nWidthHeight )
 	{
+#ifdef PLATFORM_WEBOS
+		// vcscreen.z is the sign applied to the finished clip-space Y: -1 while drawing into the window surface
+		// (see g_nWebOSWinFlipH), +1 for render targets. Kept in the top bit of the cache key.
+		extern __attribute__(( visibility( "default" ) )) int g_nWebOSWinFlipH;
+		if ( g_nWebOSWinFlipH )
+			nWidthHeight |= 0x80000000u;
+#endif
 		if ( m_nScreenWidthHeight == nWidthHeight )
 			return;
 		
 		m_nScreenWidthHeight = nWidthHeight;
 
+#ifdef PLATFORM_WEBOS
+		float fWidth = (float)( nWidthHeight & 0xFFFF ), fHeight = (float)( ( nWidthHeight >> 16 ) & 0x7FFF );
+		float v[4] = { 1.0f / fWidth, 1.0f / fHeight, ( nWidthHeight & 0x80000000u ) ? -1.0f : 1.0f, fHeight };
+#else
 		float fWidth = (float)( nWidthHeight & 0xFFFF ), fHeight = (float)( nWidthHeight >> 16 );
 		// Apply half pixel offset to output vertices to account for the pixel center difference between D3D9 and OpenGL.
 		// We output vertices in clip space, which ranges from [-1,1], so 1.0/width in clip space transforms into .5/width in screenspace, see: "Viewports and Clipping (Direct3D 9)" in the DXSDK
 		float v[4] = { 1.0f / fWidth, 1.0f / fHeight, fWidth, fHeight };
+#endif
 		if ( m_locVertexScreenParams >= 0 )
 			gGL->glUniform4fv( m_locVertexScreenParams, 1, v );
 	}
@@ -276,6 +291,14 @@ public:
 	
 	int						m_NumUniformBufferParams[kGLMNumProgramTypes];
 	GLint					m_UniformBufferParams[kGLMNumProgramTypes][256];
+#ifdef PLATFORM_WEBOS
+	// what the GL program currently holds for each vc[]/pc[] element (all-0xFF = unknown)
+	float					m_UniformCache[kGLMNumProgramTypes][256][4];
+	// "pcm": mediump copy of the fragment constants, read by statements the precision pass narrowed (webos_fragprec.inl)
+	bool					m_bHasFragParamsM;
+	GLint					m_UniformBufferParamsM[256];
+	float					m_UniformCacheM[256][4];
+#endif
 	
 	GLint					m_locFragmentFakeSRGBEnable;	// "flSRGBWrite" - set to 1.0 to effect sRGB encoding on output
 	float					m_fakeSRGBEnableValue;			// shadow to avoid redundant sets of the m_locFragmentFakeSRGBEnable uniform

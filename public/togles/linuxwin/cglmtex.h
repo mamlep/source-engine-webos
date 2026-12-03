@@ -471,6 +471,8 @@ public:
 	
 protected:
 	friend class GLMContext;			// only GLMContext can make CGLMTex objects
+	friend const char *WebOS_FBOLabel( class CGLMFBO *fbo );	// webOS diagnostics (glmgr.cpp, cglmtex.cpp)
+	friend void WebOS_TexDump( const char *pPath );
 	friend class GLMTester;
 	friend class CGLMFBO;
 
@@ -520,6 +522,7 @@ protected:
 					
 	int						m_minActiveMip;//index of lowest mip that has been written.  used to drive setting of GL_TEXTURE_MAX_LEVEL.
 	int						m_maxActiveMip;//index of highest mip that has been written.  used to drive setting of GL_TEXTURE_MAX_LEVEL.
+	unsigned char			m_webosASTC;	// webOS ASTC pack: 0 = not decided, 1 = mips come from the pack, 2 = expanded DXT
 						
 	GLMContext				*m_ctx;			// link back to parent context
 		

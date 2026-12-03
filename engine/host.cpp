@@ -13,6 +13,7 @@
 #endif
 
 #include "tier1/fmtstr.h"
+#include "igame.h"
 #include "vstdlib/jobthread.h"
 
 #ifdef USE_SDL
@@ -219,6 +220,13 @@ public:
 	{
 		double dt = Sys_FloatTime() - starttime[i];
 		deltas[ i ] += dt;
+#ifdef PLATFORM_WEBOS
+		if ( g_bWebOSPhases )
+		{
+			static const char *s_pSeg[NUM_FRAME_SEGMENTS] = { "host input", "host client", "host server", "host render", "host sound", "host cldll", "host exec" };
+			WebOS_PhaseAdd( s_pSeg[i], dt );
+		}
+#endif
 	}
 	void MarkSwapTime( )
 	{
@@ -1850,10 +1858,95 @@ void Host_ShutdownServer( void )
 // Input  : time - 
 // Output : bool
 //-----------------------------------------------------------------------------
+#ifdef PLATFORM_WEBOS
+// The main thread measures its frame times ahead of a two-stage render queue, so they jitter by several ms while
+// frames reach the screen at an even (vsync) pace. Step game time by the average of the last few frames instead.
+static ConVar webos_frametime_smooth( "webos_frametime_smooth", "4", 0, "Average the frame time step over this many frames (0 = off)." );
+static ConVar webos_frametime_snap( "webos_frametime_snap", "1", 0, "Snap the smoothed frame time step to a whole number of display flips when it is close." );
+
+// display refresh period: the panel family confirmed from osd_irq (webos_panelrate.cpp), else from the display mode
+// (60 Hz when the mode reports no plausible rate)
+extern int g_nWebOSPanelHz;
+static float WebOS_RefreshPeriod()
+{
+	if ( g_nWebOSPanelHz > 0 )
+		return 1.0f / g_nWebOSPanelHz;
+	static float s_flPeriod = 0.0f;
+	if ( s_flPeriod == 0.0f )
+	{
+		MaterialVideoMode_t mode;
+		mode.m_RefreshRate = 0;
+		materials->GetDisplayMode( mode );
+		const char *pSource = "display mode";
+		if ( mode.m_RefreshRate < 23 || mode.m_RefreshRate > 250 )
+		{
+			SDL_DisplayMode sdlMode;	// togl's display mode carries no rate; ask SDL
+			mode.m_RefreshRate = SDL_GetCurrentDisplayMode( 0, &sdlMode ) == 0 ? sdlMode.refresh_rate : 0;
+			pSource = "SDL display mode";
+		}
+		const bool bValid = mode.m_RefreshRate >= 23 && mode.m_RefreshRate <= 250;
+		const int nHz = bValid ? mode.m_RefreshRate : 60;
+		s_flPeriod = 1.0f / nHz;
+		printf( "WEBOS frame time snap: %d Hz refresh (%s)\n", nHz, bValid ? pSource : "default, no display mode reports a rate" );
+	}
+	return s_flPeriod;
+}
+
+static float WebOS_SmoothFrameTime( float dt )
+{
+	enum { MAX_N = 16 };
+	static float s_History[MAX_N];
+	static int s_nCount = 0, s_nPos = 0;
+	int n = webos_frametime_smooth.GetInt();
+	if ( n > MAX_N )
+		n = MAX_N;
+	if ( n < 2 || dt > 0.1f || dt <= 0.0f )
+	{
+		s_nCount = 0;	// off, or a hitch / level load: start over
+		return dt;
+	}
+	s_History[s_nPos] = dt;
+	s_nPos = ( s_nPos + 1 ) % MAX_N;
+	if ( s_nCount < MAX_N )
+		s_nCount++;
+	const int nUse = s_nCount < n ? s_nCount : n;
+	float flSum = 0;
+	for ( int i = 1; i <= nUse; i++ )
+		flSum += s_History[( s_nPos - i + MAX_N ) % MAX_N];
+	float flAvg = flSum / nUse;
+	// An average within measurement jitter of k slots (k = 1..kMax) is used exactly, so every frame moves the world by
+	// the same amount. slot = one flip of the graphics plane: the refresh period, or at flip divider 1 the panel
+	// refresh (webos_panelrate.cpp g_nWebOSFlipHz). kMax covers two refresh periods and the frame rate cap. The 0.5 ms
+	// window must stay narrow: a wider one also catches steady rates such as 55 fps and slows game time.
+	if ( webos_frametime_snap.GetBool() )
+	{
+		extern int g_nWebOSFlipHz;
+		extern float g_flWebOSFpsCap;
+		const float flRefresh = WebOS_RefreshPeriod();
+		const float flSlot = g_nWebOSFlipHz > 0 ? 1.0f / g_nWebOSFlipHz : flRefresh;
+		int nMax = 2 * (int)( flRefresh / flSlot + 0.5f );
+		if ( g_flWebOSFpsCap > 0.0f )
+			nMax = MAX( nMax, (int)( 1.0f / ( g_flWebOSFpsCap * flSlot ) + 0.5f ) );
+		for ( int k = 1; k <= nMax; k++ )
+		{
+			if ( fabsf( flAvg - k * flSlot ) < 0.0005f )
+			{
+				flAvg = k * flSlot;
+				break;
+			}
+		}
+	}
+	return flAvg;
+}
+#endif
+
 void Host_AccumulateTime( float dt )
 {
 	// Accumulate some time
 	realtime += dt;
+#ifdef PLATFORM_WEBOS
+	dt = WebOS_SmoothFrameTime( dt );
+#endif
 
 	bool bUseNormalTickTime = true;
 #if !defined(SWDS)
@@ -3436,7 +3529,14 @@ void _Host_RunFrame (float time)
 				// NOTE:  Do we want do this at start or end of this loop?
 				++host_tickcount;
 				++host_currentframetick;
+#ifdef PLATFORM_WEBOS
+				// usercmds are stamped with this tick, and the server zeroes commands more than 2.5 s from its own tick
+				// (CBasePlayer::IsUserCmdDataValid). host_tickcount does not follow the server's tick across save loads and
+				// map changes, so use the server-synced client tick as the non-threaded path does, advanced per tick.
+				g_ClientGlobalVariables.tickcount = cl.GetClientTickCount() + tick;
+#else
 				g_ClientGlobalVariables.tickcount = host_tickcount;
+#endif
 				bool bFinalTick = tick==(serverticks-1) ? true : false;
 				_Host_RunFrame_Input( prevremainder, bFinalTick );
 				prevremainder = 0;
@@ -3594,8 +3694,767 @@ Host_Frame
 
 ==============================
 */
+
+#ifdef PLATFORM_WEBOS
+//-----------------------------------------------------------------------------
+// webOS developer hooks, run once per host frame (WebOS_ApplyLiveCvars). All are triggered by files in /tmp and
+// cost a few stat-type calls per second when unused:
+//   /tmp/webos_cvars.txt   applied when it changes (polled every 2 s), one entry per line, logged as LIVECVAR:
+//                          "name value" sets a cvar (bypassing FCVAR_CHEAT), "!command" runs a command,
+//                          "?name" prints a cvar, "?tonemap" the tone map scale, "#" starts a comment
+//   /tmp/webos_prof        sampling profiler: "<seconds> [wall|deep]" (polled every 1 s)
+//   /tmp/frametrace        dump the next 400 frames of the per-thread frame trace (polled every 1 s)
+//   /tmp/phases            phase timers while the file exists (polled every 0.1 s)
+//   /tmp/memprof           memory profiler dump (stall watchdog thread, polled every 1 s)
+// plus the stall watchdog, hitch lines, the DEMOSTATS summary and the thread core placement.
+//-----------------------------------------------------------------------------
+#include <sys/stat.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/time.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#include <dirent.h>
+
+// CPU-time profiler: pc/lr of whichever thread the ITIMER_PROF signal lands on (1 kHz)
+#define WEBOS_PROF_MAX 200000
+static struct { unsigned int tid, pc, lr; } s_ProfSamples[WEBOS_PROF_MAX];
+static volatile int s_nProfSamples = 0;
+static double s_flProfEnd = 0;
+
+static void WebOS_ProfHandler( int sig, siginfo_t *info, void *ctx )
+{
+	int i = __sync_fetch_and_add( &s_nProfSamples, 1 );
+	if ( i >= WEBOS_PROF_MAX )
+		return;
+	ucontext_t *uc = (ucontext_t *)ctx;
+	s_ProfSamples[i].tid = (unsigned int)syscall( SYS_gettid );
+	s_ProfSamples[i].pc = (unsigned int)uc->uc_mcontext.arm_pc;
+	s_ProfSamples[i].lr = (unsigned int)uc->uc_mcontext.arm_lr;
+}
+
+// Wall-clock profiler: every thread is sampled on a timer, with pc, lr and WEBOS_WALL_WORDS stack words. "deep" mode
+// scans further up the stack and keeps only words that point into executable mappings (return addresses, plus stale
+// ones), so call chains are visible.
+#define WEBOS_WALL_MAX 40000
+#define WEBOS_WALL_WORDS 48
+#define WEBOS_MAP_MAX 4096
+static unsigned int s_MapLo[WEBOS_MAP_MAX], s_MapHi[WEBOS_MAP_MAX];
+static unsigned char s_MapExec[WEBOS_MAP_MAX];
+static int s_nMaps = 0;
+static unsigned int s_nExecLo = 0, s_nExecHi = 0;
+static bool s_bWallDeep = false;
+static void WebOS_ReadMaps()
+{
+	s_nMaps = 0;
+	s_nExecLo = 0xFFFFFFFFu; s_nExecHi = 0;
+	FILE *in = fopen( "/proc/self/maps", "r" );
+	if ( !in )
+		return;
+	char ln[512];
+	while ( fgets( ln, sizeof( ln ), in ) && s_nMaps < WEBOS_MAP_MAX )
+	{
+		unsigned int lo, hi; char perms[8];
+		if ( sscanf( ln, "%x-%x %7s", &lo, &hi, perms ) != 3 || perms[0] != 'r' )
+			continue;
+		s_MapLo[s_nMaps] = lo; s_MapHi[s_nMaps] = hi; s_MapExec[s_nMaps] = ( perms[2] == 'x' );
+		if ( perms[2] == 'x' )
+		{
+			if ( lo < s_nExecLo ) s_nExecLo = lo;
+			if ( hi > s_nExecHi ) s_nExecHi = hi;
+		}
+		s_nMaps++;
+	}
+	fclose( in );
+}
+static struct { unsigned int tid, pc, lr, w[WEBOS_WALL_WORDS]; double t; } s_WallSamples[WEBOS_WALL_MAX];	// t: sample time (Plat_FloatTime), written last on each line
+static volatile int s_nWallSamples = 0;
+static int s_WallTids[128], s_nWallTids = 0;
+static bool s_bWallMode = false;
+
+static void WebOS_WallSample( int sig, siginfo_t *info, void *ctx )
+{
+	int i = __sync_fetch_and_add( &s_nWallSamples, 1 );
+	if ( i >= WEBOS_WALL_MAX )
+		return;
+	ucontext_t *uc = (ucontext_t *)ctx;
+	s_WallSamples[i].tid = (unsigned int)syscall( SYS_gettid );
+	s_WallSamples[i].pc = (unsigned int)uc->uc_mcontext.arm_pc;
+	s_WallSamples[i].lr = (unsigned int)uc->uc_mcontext.arm_lr;
+	s_WallSamples[i].t = Plat_FloatTime();
+	const unsigned int *sp = (const unsigned int *)uc->uc_mcontext.arm_sp;
+	if ( s_bWallDeep )
+	{
+		int n = 0;
+		// the readable mapping that holds the stack bounds the scan (binary search: /proc/self/maps is sorted)
+		unsigned int nTop = 0;
+		{
+			int lo = 0, hi = s_nMaps - 1;
+			while ( lo <= hi )
+			{
+				const int m = ( lo + hi ) >> 1;
+				if ( (unsigned int)sp < s_MapLo[m] ) hi = m - 1;
+				else if ( (unsigned int)sp >= s_MapHi[m] ) lo = m + 1;
+				else { nTop = s_MapHi[m]; break; }
+			}
+		}
+		if ( nTop )
+		{
+			const unsigned int *end = sp + 2500;
+			if ( (unsigned int)end > nTop )
+				end = (const unsigned int *)nTop;
+			for ( const unsigned int *q = sp; q < end && n < WEBOS_WALL_WORDS; q++ )
+			{
+				const unsigned int w = *q;
+				if ( w < s_nExecLo || w >= s_nExecHi )
+					continue;
+				int lo = 0, hi = s_nMaps - 1;
+				while ( lo <= hi )
+				{
+					const int m = ( lo + hi ) >> 1;
+					if ( w < s_MapLo[m] ) hi = m - 1;
+					else if ( w >= s_MapHi[m] ) lo = m + 1;
+					else { if ( s_MapExec[m] ) s_WallSamples[i].w[n++] = w; break; }
+				}
+			}
+		}
+		for ( ; n < WEBOS_WALL_WORDS; n++ )
+			s_WallSamples[i].w[n] = 0;
+		return;
+	}
+	for ( int k = 0; k < WEBOS_WALL_WORDS; k++ )
+		s_WallSamples[i].w[k] = sp[k];
+}
+
+// timer tick (on whichever thread takes SIGALRM, usually the main thread): fan the sample signal out to every thread
+static void WebOS_WallTick( int sig, siginfo_t *info, void *ctx )
+{
+	int pid = getpid();
+	int self = (int)syscall( SYS_gettid );
+	// this thread is sampled from the context the timer interrupted (a signal to itself would only show this handler)
+	WebOS_WallSample( sig, info, ctx );
+	for ( int i = 0; i < s_nWallTids; i++ )
+		if ( s_WallTids[i] != self )
+			syscall( SYS_tgkill, pid, s_WallTids[i], SIGPROF );
+}
+
+#ifndef RUSAGE_THREAD
+#define RUSAGE_THREAD 1
+#endif
+// frame trace helper: preemptions (involuntary context switches) + 0.01 * CPU ms (capped at 99) of the calling thread
+// since its previous call
+static float WebOS_TraceThreadDelta()
+{
+	static __thread long s_nLastSw = -1;
+	static __thread double s_flLastCpu = 0;
+	struct rusage ru;
+	if ( getrusage( RUSAGE_THREAD, &ru ) != 0 )
+		return 0.0f;
+	struct timespec ts;
+	clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts );
+	const double flCpu = ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+	float fl = 0.0f;
+	if ( s_nLastSw >= 0 )
+	{
+		double flMs = flCpu - s_flLastCpu;
+		if ( flMs > 99.0 ) flMs = 99.0;
+		fl = (float)( ru.ru_nivcsw - s_nLastSw ) + 0.01f * (float)flMs;
+	}
+	s_nLastSw = ru.ru_nivcsw; s_flLastCpu = flCpu;
+	return fl;
+}
+
+//-----------------------------------------------------------------------------
+// Stall watchdog: a thread watches the main thread's frame heartbeat (WebOS_StallBeat). When a frame runs longer than
+// 120 ms it samples the main thread's stack every 25 ms (the deep wall sampler) until the frame ends, then appends a
+// "STALL <ms> at <t>" header, the executable mappings and the samples ("<tid> <pc> <lr> <words...> t<time>") to
+// /tmp/stallsamples.out, and copies /proc/self/maps to /tmp/stallsamples.maps. At most 30 stalls per run; not while a
+// profiler run (/tmp/webos_prof) owns the sample buffer. webos_stall_watch 0 turns it off.
+//-----------------------------------------------------------------------------
+static volatile double s_flStallBeat = 0;
+static volatile int s_nStallSampling = 0;
+static volatile int s_nStallWatchQuit = 0;	// set at shutdown: the thread ends before the engine library is unloaded
+static pthread_t s_StallWatchThread;
+static bool s_bStallWatchRunning = false;
+static void WebOS_StallSample( int sig, siginfo_t *info, void *ctx )
+{
+	if ( !s_nStallSampling )
+		return;
+	WebOS_WallSample( sig, info, ctx );
+}
+extern "C" int WebOS_MemProfDump( const char *pPath );	// tier0/memstd.cpp
+static void *WebOS_StallWatchThread( void * );
+// engine shutdown: the watchdog thread and the SIGPROF handler live in this library, which the launcher unloads next
+void WebOS_StallWatchStop()
+{
+	if ( s_bStallWatchRunning )
+	{
+		s_nStallWatchQuit = 1;
+		pthread_join( s_StallWatchThread, NULL );
+		s_bStallWatchRunning = false;
+	}
+	struct itimerval off = {};
+	setitimer( ITIMER_PROF, &off, NULL );	// the profiler's timers, in case a run was still going
+	signal( SIGPROF, SIG_IGN );
+	if ( s_bWallMode )
+	{
+		setitimer( ITIMER_REAL, &off, NULL );
+		signal( SIGALRM, SIG_IGN );
+	}
+}
+static void *WebOS_StallWatchThread( void * )
+{
+	const int nMainTid = getpid();
+	int nStalls = 0;
+	int nMemProfTick = 0;
+	double flMemProfDone = 0;
+	while ( !s_nStallWatchQuit )
+	{
+		usleep( 25000 );
+		// memory profiler dump (tier0/memstd.cpp, enabled by /tmp/memprof.on at start): /tmp/memprof -> /tmp/memprof.out.
+		// The trigger is kept 3 s so the GL layer also writes /tmp/memprof_tex.out, then removed.
+		if ( ++nMemProfTick % 40 == 0 )
+		{
+			if ( flMemProfDone > 0 && Plat_FloatTime() - flMemProfDone > 3.0 )
+			{
+				unlink( "/tmp/memprof" );
+				flMemProfDone = 0;
+			}
+			else if ( flMemProfDone == 0 && access( "/tmp/memprof", F_OK ) == 0 )
+			{
+				WebOS_MemProfDump( "/tmp/memprof.out" );
+				flMemProfDone = Plat_FloatTime();
+			}
+		}
+		const double flBeat = s_flStallBeat;
+		if ( flBeat <= 0 || Plat_FloatTime() - flBeat < 0.120 || nStalls >= 30 || s_flProfEnd > 0 )
+			continue;
+		// a long frame: sample until the heartbeat moves
+		nStalls++;
+		WebOS_ReadMaps();
+		s_bWallDeep = true;
+		s_nWallSamples = 0;
+		s_nStallSampling = 1;
+		const double flStart = flBeat;
+		int nSent = 0;
+		while ( s_flStallBeat == flBeat && nSent < 200 && !s_nStallWatchQuit )
+		{
+			syscall( SYS_tgkill, nMainTid, nMainTid, SIGPROF );
+			nSent++;
+			usleep( 25000 );
+		}
+		s_nStallSampling = 0;
+		const double flEnd = Plat_FloatTime();	// the frame ended (or the level stopped: heartbeat 0) about now
+		usleep( 2000 );
+		const int nw = s_nWallSamples < WEBOS_WALL_MAX ? s_nWallSamples : WEBOS_WALL_MAX;
+		FILE *fw = fopen( "/tmp/stallsamples.out", "a" );
+		if ( fw )
+		{
+			fprintf( fw, "STALL %.0f at %.2f samples %d pid %d\n", ( flEnd - flStart ) * 1000.0, flStart, nw, (int)getpid() );
+			// executable mappings (address randomisation: every run has its own layout)
+			FILE *fm = fopen( "/proc/self/maps", "r" );
+			if ( fm )
+			{
+				char ln[512];
+				while ( fgets( ln, sizeof( ln ), fm ) )
+				{
+					char *perm = strchr( ln, ' ' );
+					if ( perm && perm[3] == 'x' )
+						fprintf( fw, "MAP %s", ln );
+				}
+				fclose( fm );
+			}
+			for ( int i = 0; i < nw; i++ )
+			{
+				fprintf( fw, "%u %x %x", s_WallSamples[i].tid, s_WallSamples[i].pc, s_WallSamples[i].lr );
+				for ( int k = 0; k < WEBOS_WALL_WORDS; k++ )
+					fprintf( fw, " %x", s_WallSamples[i].w[k] );
+				fprintf( fw, " t%.4f\n", s_WallSamples[i].t );
+			}
+			fclose( fw );
+		}
+		FILE *in = fopen( "/proc/self/maps", "r" ), *out = fopen( "/tmp/stallsamples.maps", "w" );
+		if ( in && out )
+		{
+			char ln[512];
+			while ( fgets( ln, sizeof( ln ), in ) )
+				fputs( ln, out );
+		}
+		if ( in ) fclose( in );
+		if ( out ) fclose( out );
+		printf( "STALLWATCH main thread frame of %.0f ms at %.2f: %d stack samples to /tmp/stallsamples.out\n", ( flEnd - flStart ) * 1000.0, flStart, nw );
+	}
+	return NULL;
+}
+static void WebOS_StallBeat( double now )
+{
+	static ConVar webos_stall_watch( "webos_stall_watch", "1", 0, "webOS: sample the main thread's stack during frames longer than 120 ms (/tmp/stallsamples.out)" );
+	static bool s_bStarted = false;
+	if ( !s_bStarted && webos_stall_watch.GetBool() )
+	{
+		s_bStarted = true;
+		struct sigaction sa;
+		memset( &sa, 0, sizeof( sa ) );
+		sa.sa_sigaction = WebOS_StallSample;
+		sa.sa_flags = SA_SIGINFO | SA_RESTART;
+		sigaction( SIGPROF, &sa, NULL );
+		s_bStallWatchRunning = pthread_create( &s_StallWatchThread, NULL, WebOS_StallWatchThread, NULL ) == 0;
+		printf( "WEBOS stall watchdog on (main thread frames over 120 ms are sampled)\n" );
+	}
+	// not during level loads, nor while the app is hidden (the engine then sleeps between frames on purpose)
+	s_flStallBeat = ( webos_stall_watch.GetBool() && cl.IsActive() && game->IsActiveApp() ) ? now : 0;
+}
+static void WebOS_ProfPoll( double now )
+{
+	static double s_flNextPoll = 0;
+	if ( s_flProfEnd > 0 )
+	{
+		if ( now < s_flProfEnd )
+			return;
+		struct itimerval off;
+		memset( &off, 0, sizeof( off ) );
+		setitimer( s_bWallMode ? ITIMER_REAL : ITIMER_PROF, &off, NULL );
+		s_flProfEnd = 0;
+		{
+			// hand SIGPROF back to the stall watchdog (a no-op handler until it samples)
+			struct sigaction ss;
+			memset( &ss, 0, sizeof( ss ) );
+			ss.sa_sigaction = WebOS_StallSample;
+			ss.sa_flags = SA_SIGINFO | SA_RESTART;
+			sigaction( SIGPROF, &ss, NULL );
+		}
+		if ( s_bWallMode )
+		{
+			int nw = s_nWallSamples < WEBOS_WALL_MAX ? s_nWallSamples : WEBOS_WALL_MAX;
+			FILE *fw = fopen( "/tmp/webos_wall.out", "w" );
+			if ( fw )
+			{
+				for ( int i = 0; i < nw; i++ )
+				{
+					fprintf( fw, "%u %x %x", s_WallSamples[i].tid, s_WallSamples[i].pc, s_WallSamples[i].lr );
+					for ( int k = 0; k < WEBOS_WALL_WORDS; k++ )
+						fprintf( fw, " %x", s_WallSamples[i].w[k] );
+					fprintf( fw, " t%.4f\n", s_WallSamples[i].t );
+				}
+				fclose( fw );
+			}
+			s_nProfSamples = 0;
+		}
+		int n = s_nProfSamples < WEBOS_PROF_MAX ? s_nProfSamples : WEBOS_PROF_MAX;
+		FILE *f = fopen( "/tmp/webos_prof.out", "w" );
+		if ( f )
+		{
+			for ( int i = 0; i < n; i++ )
+				fprintf( f, "%u %x %x\n", s_ProfSamples[i].tid, s_ProfSamples[i].pc, s_ProfSamples[i].lr );
+			fclose( f );
+		}
+		FILE *in = fopen( "/proc/self/maps", "r" );
+		FILE *out = fopen( "/tmp/webos_prof.maps", "w" );
+		if ( in && out )
+		{
+			char ln[512];
+			while ( fgets( ln, sizeof( ln ), in ) )
+				fputs( ln, out );
+		}
+		if ( in ) fclose( in );
+		if ( out ) fclose( out );
+		printf( "WEBOS profiler: wrote %d samples, main tid %u\n", n, (unsigned int)syscall( SYS_gettid ) );
+		return;
+	}
+	if ( now < s_flNextPoll )
+		return;
+	s_flNextPoll = now + 1.0;
+	FILE *fTrig = fopen( "/tmp/webos_prof", "r" );
+	if ( !fTrig )
+		return;
+	int nSeconds = 10;
+	char szMode[16] = "";
+	if ( fscanf( fTrig, "%d %15s", &nSeconds, szMode ) < 1 || nSeconds < 1 || nSeconds > 600 )
+		nSeconds = 10;
+	fclose( fTrig );
+	unlink( "/tmp/webos_prof" );
+	s_nProfSamples = 0;
+	s_bWallDeep = ( szMode[0] == 'd' );	// "deep"
+	s_bWallMode = ( szMode[0] == 'w' ) || s_bWallDeep;	// "wall"
+	if ( s_bWallMode )
+	{
+		if ( s_bWallDeep )
+			WebOS_ReadMaps();
+		s_nWallSamples = 0;
+		s_nWallTids = 0;
+		DIR *d = opendir( "/proc/self/task" );
+		if ( d )
+		{
+			struct dirent *e;
+			while ( ( e = readdir( d ) ) != NULL && s_nWallTids < 128 )
+				if ( e->d_name[0] >= '0' && e->d_name[0] <= '9' )
+					s_WallTids[s_nWallTids++] = atoi( e->d_name );
+			closedir( d );
+		}
+		struct sigaction sw;
+		memset( &sw, 0, sizeof( sw ) );
+		sw.sa_sigaction = WebOS_WallSample;
+		sw.sa_flags = SA_SIGINFO | SA_RESTART;
+		sigaction( SIGPROF, &sw, NULL );
+		sw.sa_sigaction = WebOS_WallTick;
+		sigaction( SIGALRM, &sw, NULL );
+		struct itimerval tw;
+		tw.it_interval.tv_sec = 0;
+		tw.it_interval.tv_usec = s_bWallDeep ? 20000 : 10000;
+		tw.it_value = tw.it_interval;
+		setitimer( ITIMER_REAL, &tw, NULL );
+		s_flProfEnd = now + nSeconds;
+		printf( "WEBOS profiler: wall-clock sampling of %d threads for %d s\n", s_nWallTids, nSeconds );
+		return;
+	}
+	struct sigaction sa;
+	memset( &sa, 0, sizeof( sa ) );
+	sa.sa_sigaction = WebOS_ProfHandler;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigaction( SIGPROF, &sa, NULL );
+	struct itimerval tv;
+	tv.it_interval.tv_sec = 0;
+	tv.it_interval.tv_usec = 1000;
+	tv.it_value = tv.it_interval;
+	setitimer( ITIMER_PROF, &tv, NULL );
+	s_flProfEnd = now + nSeconds;
+	printf( "WEBOS profiler: sampling for %d s\n", nSeconds );
+}
+
+static void WebOS_ApplyLiveCvars()
+{
+	static double s_flNext = 0;
+	static time_t s_mtime = 0;
+	double now = Plat_FloatTime();
+	static int s_nFrames = 0;
+	{
+		// Core placement (four or more cores online): main, render and GL thread each need most of a core and lose frames
+		// when they preempt each other. They get cores 1, 2 and 3; every other thread of this process goes to core 0.
+		// Only this process is touched; webos_pin_threads 0 hands everything back to the scheduler.
+		static ConVar webos_pin_threads( "webos_pin_threads", "1", 0, "webOS: give the main, render and GL threads a core each (0 = let the scheduler place them)" );
+		static ConVar webos_stats( "webos_stats", "0", 0, "webOS: print the periodic statistics lines (LIVECVAR fps, GLSTATS, GLTHREAD) to the log; costs about one frame every few seconds" );
+		g_WebOSTraceVals[5] = webos_stats.GetBool() ? 1.0 : 0.0;
+		static int s_nPinFrame = 0, s_nPinMode = -1;
+		static int s_nPinRender = 0, s_nPinGL = 0;
+		static int s_KnownTids[256], s_nKnownTids = 0;
+		if ( ( ++s_nPinFrame % 90 ) == 0 )
+		{
+			const int nMode = ( webos_pin_threads.GetBool() && sysconf( _SC_NPROCESSORS_ONLN ) >= 4 ) ? 1 : 0;
+			const int nRender = (int)g_WebOSTraceVals[6], nGL = (int)g_WebOSTraceVals[7];
+			// Nice level of all of this process's threads while the core layout is on (the GPU driver's helper threads
+			// are part of every frame too). With a HZ=100 kernel a system process waking on one of our cores can hold it
+			// for up to 10 ms; a better nice level gives the core back as soon as our thread wakes. 0 = default priority.
+			static ConVar webos_thread_nice( "webos_thread_nice", "-10", 0, "webOS: nice level of the game's threads while the core layout is on (0 = default priority)" );
+			static int s_nNice = 0;
+			const int nNice = nMode ? clamp( webos_thread_nice.GetInt(), -20, 0 ) : 0;
+			if ( nMode != s_nPinMode || nRender != s_nPinRender || nGL != s_nPinGL || nNice != s_nNice )
+				s_nKnownTids = 0;	// something changed: place every thread again
+			if ( nMode && s_nKnownTids )
+			{
+				// The TV's power management takes a core offline now and then; the kernel then moves a thread pinned
+				// there to any core for good. Place every thread again when a frame thread has lost its core.
+				const int nTids[3] = { (int)getpid(), nRender, nGL };
+				const int nCores[3] = { 1, 2, 3 };
+				for ( int i = 0; i < 3; i++ )
+				{
+					unsigned long nHave = 0;
+					if ( nTids[i] > 0 && syscall( SYS_sched_getaffinity, nTids[i], sizeof( nHave ), &nHave ) > 0 && ( nHave & 0xF ) != ( 1ul << nCores[i] ) )
+					{
+						static int s_nRepins = 0;
+						if ( ++s_nRepins <= 20 )
+							printf( "WEBOS thread placement lost (thread %d, core %d; a core was offline), placing threads again\n", nTids[i], nCores[i] );
+						s_nKnownTids = 0;
+						break;
+					}
+				}
+			}
+			if ( nNice != s_nNice )
+			{
+				// raising the priority needs root: say so instead of claiming it
+				if ( setpriority( PRIO_PROCESS, 0, nNice ) == 0 )
+					printf( "WEBOS thread priority: nice %d for all threads of the game\n", nNice );
+				else
+					printf( "WEBOS thread priority: nice %d not permitted, left as it is\n", nNice );
+			}
+			s_nNice = nNice;
+			if ( nMode || s_nPinMode > 0 )
+			{
+				const int nMain = getpid();
+				DIR *d = opendir( "/proc/self/task" );
+				if ( d )
+				{
+					struct dirent *ent;
+					while ( ( ent = readdir( d ) ) != NULL )
+					{
+						if ( ent->d_name[0] < '0' || ent->d_name[0] > '9' )
+							continue;
+						const int tid = atoi( ent->d_name );
+						bool bKnown = false;
+						for ( int i = 0; i < s_nKnownTids && !bKnown; i++ )
+							bKnown = ( s_KnownTids[i] == tid );
+						if ( bKnown )
+							continue;
+						if ( s_nKnownTids < 256 )
+							s_KnownTids[s_nKnownTids++] = tid;
+						unsigned long nMask = 0xF;
+						if ( nMode )
+						{
+							nMask = ( tid == nMain ) ? 0x2 : ( tid == nRender ) ? 0x4 : ( tid == nGL ) ? 0x8 : 0x1;
+							// The GPU driver's threads ("mali-*": job submission and completion) are part of every frame;
+							// on core 0 they wait behind the compositor, so they share the render and GL threads' cores
+							// (short bursts, about 4% of a core).
+							static ConVar webos_driver_thread_cores( "webos_driver_thread_cores", "12", 0, "webOS: core mask for the GPU driver's helper threads of the game (12 = cores 2+3, 1 = core 0 with the other helper threads)" );
+							if ( nMask == 0x1 )
+							{
+								char szPath[64], szComm[32] = "";
+								snprintf( szPath, sizeof( szPath ), "/proc/self/task/%d/comm", tid );
+								FILE *fComm = fopen( szPath, "r" );
+								if ( fComm )
+								{
+									if ( !fgets( szComm, sizeof( szComm ), fComm ) ) szComm[0] = 0;
+									fclose( fComm );
+								}
+								if ( !strncmp( szComm, "mali-", 5 ) && ( webos_driver_thread_cores.GetInt() & 0xF ) )
+									nMask = webos_driver_thread_cores.GetInt() & 0xF;
+								// The engine's compute job threads ("CmpJob*", e.g. particle simulation) are waited on by the
+								// main thread; they find free time on the render and GL threads' cores.
+								static ConVar webos_job_thread_cores( "webos_job_thread_cores", "12", 0, "webOS: core mask for the engine's compute job threads (12 = cores 2+3, 0 = core 0 with the other helper threads)" );
+								if ( !strncmp( szComm, "CmpJob", 6 ) && ( webos_job_thread_cores.GetInt() & 0xF ) )
+									nMask = webos_job_thread_cores.GetInt() & 0xF;
+							}
+						}
+						syscall( SYS_sched_setaffinity, tid, sizeof( nMask ), &nMask );
+						setpriority( PRIO_PROCESS, tid, nNice );
+					}
+					closedir( d );
+				}
+				if ( nMode != s_nPinMode )
+					printf( "WEBOS core placement: %s (main %d, render %d, gl %d)\n", nMode ? "one core each for main/render/GL" : "off", nMain, nRender, nGL );
+			}
+			s_nPinMode = nMode; s_nPinRender = nRender; s_nPinGL = nGL;
+		}
+	}
+	{
+		// frame trace, main thread: frame end time, interval, time waiting for the render thread, preemptions/CPU
+		static double s_flLastTrace = 0;
+		WebOS_TraceRecord( 0, now, s_flLastTrace > 0 ? (float)( ( now - s_flLastTrace ) * 1000.0 ) : 0.0f, (float)( g_WebOSTraceVals[0] * 1000.0 ), WebOS_TraceThreadDelta() );
+		{
+			// view position and angles: matches a recording of manual play to places in the map
+			extern Vector g_MainViewOrigin;
+			WebOS_TraceRecord( 3, now, g_MainViewOrigin.x, g_MainViewOrigin.y, g_MainViewOrigin.z );
+			WebOS_TraceRecord( 4, now, cl.viewangles[0], cl.viewangles[1], 0.0f );
+			// client game time, portal views drawn, engine frame step
+			WebOS_TraceRecord( 5, now, (float)g_ClientGlobalVariables.curtime, (float)g_nWebOSPortalViews, (float)( host_frametime * 1000.0 ) );
+			g_nWebOSPortalViews = 0;
+		}
+		g_WebOSTraceVals[0] = 0;
+		s_flLastTrace = now;
+	}
+	WebOS_StallBeat( now );
+	WebOS_ProfPoll( now );
+	{
+		extern void WebOS_WarmFrame( bool bInLevel );
+		WebOS_WarmFrame( cl.IsActive() );
+	}
+	{
+		extern void WebOS_DemoComboFrame();
+		WebOS_DemoComboFrame();	// Select held 1 s: demo recording on/off (keys.cpp)
+	}
+	{
+		// hitch log: frames over 40 ms, with pages swapped in since the previous hitch
+		static double s_flLast = 0;
+		static long s_nLastSwapIn = -1;
+		long nSwapIn = -1;
+		if ( s_flLast > 0 && now - s_flLast > 0.040 && game->IsActiveApp() )	// hidden app: deliberate sleep
+		{
+			FILE *vm = fopen( "/proc/vmstat", "r" );
+			if ( vm )
+			{
+				char ln[128];
+				while ( fgets( ln, sizeof( ln ), vm ) )
+					if ( sscanf( ln, "pswpin %ld", &nSwapIn ) == 1 )
+						break;
+				fclose( vm );
+			}
+			printf( "HITCH %.0f ms at %.1f, swapin pages since last hitch: %ld\n", ( now - s_flLast ) * 1000.0, now,
+				( s_nLastSwapIn >= 0 && nSwapIn >= 0 ) ? nSwapIn - s_nLastSwapIn : -1 );
+			s_nLastSwapIn = nSwapIn;
+			WebOS_HitchReport( s_flLast, now );	// what the slow frame did: shader links, uploads, file opens
+		}
+		else
+			WebOS_HitchReport( now, now );	// normal frame: only resets the counters
+		{
+			// demo playback summary: frame intervals while a demo plays back, one DEMOSTATS line when it ends
+			static CUtlVector< float > s_DemoFrames;
+			static bool s_bDemoWasPlaying = false;
+			static int s_nDemoSkip = 0;
+			const bool bPlaying = demoplayer && demoplayer->IsPlayingBack() && cl.IsActive();
+			if ( bPlaying && !s_bDemoWasPlaying )
+				s_nDemoSkip = 2;	// the first frames still contain the end of the demo's level load
+			if ( bPlaying && s_flLast > 0 && --s_nDemoSkip < 0 )
+				s_DemoFrames.AddToTail( (float)( ( now - s_flLast ) * 1000.0 ) );
+			if ( s_bDemoWasPlaying && !bPlaying && s_DemoFrames.Count() > 10 )
+			{
+				CUtlVector< float > sorted;
+				sorted.CopyArray( s_DemoFrames.Base(), s_DemoFrames.Count() );
+				sorted.Sort( []( const float *a, const float *b ) { return *a < *b ? -1 : ( *a > *b ? 1 : 0 ); } );
+				const int n = sorted.Count();
+				double flSum = 0;
+				int nMissed = 0, nHitch = 0;
+				for ( int i = 0; i < n; i++ )
+				{
+					flSum += sorted[i];
+					if ( sorted[i] > 20.0f ) nMissed++;
+					if ( sorted[i] > 40.0f ) nHitch++;
+				}
+				// intervals in flip slots (1 / g_nWebOSFlipHz at flip divider 1, else the refresh period), rounded; 4+ together
+				extern int g_nWebOSFlipHz;
+				const float flSlot = 1000.0f * ( g_nWebOSFlipHz > 0 ? 1.0f / g_nWebOSFlipHz : WebOS_RefreshPeriod() );
+				int nSlots[4] = { 0, 0, 0, 0 };
+				for ( int i = 0; i < n; i++ )
+					nSlots[clamp( (int)( sorted[i] / flSlot + 0.5f ), 1, 4 ) - 1]++;
+				printf( "DEMOSTATS frames %d, %.1f s, avg %.2f ms (%.1f fps), p50 %.1f, p99 %.1f, max %.1f ms, missed (>20 ms) %d, hitches (>40 ms) %d | slots %.1f ms: 1:%d 2:%d 3:%d 4+:%d\n",
+					n, flSum / 1000.0, flSum / n, 1000.0 * n / flSum, sorted[n / 2], sorted[( n * 99 ) / 100], sorted[n - 1], nMissed, nHitch,
+					flSlot, nSlots[0], nSlots[1], nSlots[2], nSlots[3] );
+				// the frame trace of the playback (up to the ring size, 4096 frames) to /tmp/ftrace2.out
+				WebOS_TraceDump( n + 8 < 4096 ? n + 8 : 4096 );
+				printf( "DEMOTRACE /tmp/ftrace2.out (%d frames)\n", n );
+			}
+			if ( !bPlaying && s_bDemoWasPlaying )
+				s_DemoFrames.RemoveAll();
+			s_bDemoWasPlaying = bPlaying;
+		}
+		s_flLast = now;
+	}
+	{
+		// frame trace: touch /tmp/frametrace and the next 400 frames of the per-thread trace go to /tmp/ftrace2.out
+		static double s_flNextPoll = 0;
+		static int s_nLeft = -1;
+		if ( s_nLeft < 0 && now >= s_flNextPoll )
+		{
+			s_flNextPoll = now + 1.0;
+			if ( access( "/tmp/frametrace", F_OK ) == 0 )
+				s_nLeft = 400;
+		}
+		if ( s_nLeft >= 0 && --s_nLeft == 0 )
+		{
+			WebOS_TraceDump( 400 );
+			unlink( "/tmp/frametrace" );
+			s_nLeft = -1;
+		}
+	}
+	{
+		// phase timers: one PHASE report for the window /tmp/phases existed (polled every 0.1 s so that a stretch of a
+		// second or two can be measured)
+		static double s_flPhasePoll = 0;
+		static int s_nPhaseFrames = 0;
+		s_nPhaseFrames++;
+		if ( now >= s_flPhasePoll )
+		{
+			s_flPhasePoll = now + 0.1;
+			if ( ( access( "/tmp/phases", F_OK ) == 0 ) != g_bWebOSPhases )
+			{
+				if ( g_bWebOSPhases )
+					printf( "PHASE window of %d frames ending at %.2f\n", s_nPhaseFrames, now );
+				WebOS_PhaseReport( s_nPhaseFrames );	// prints (when it was on), resets, re-reads the file
+				s_nPhaseFrames = 0;
+			}
+		}
+	}
+	static double s_flFpsStart = 0;
+	s_nFrames++;
+	if ( s_flFpsStart == 0 )
+		s_flFpsStart = now;
+	else if ( now - s_flFpsStart >= 10.0 )
+	{
+		static double s_flMainCpuLast = 0;
+		struct timespec tsCpu;
+		clock_gettime( CLOCK_THREAD_CPUTIME_ID, &tsCpu );
+		double flMainCpu = tsCpu.tv_sec + tsCpu.tv_nsec * 1e-9;
+		if ( g_WebOSTraceVals[5] != 0.0 ) printf( "LIVECVAR fps %.1f (%d frames / %.1f s), main thread cpu %.2f ms/frame\n", s_nFrames / ( now - s_flFpsStart ), s_nFrames, now - s_flFpsStart,
+			( flMainCpu - s_flMainCpuLast ) * 1000.0 / s_nFrames );
+		s_flMainCpuLast = flMainCpu;
+		s_nFrames = 0;
+		s_flFpsStart = now;
+	}
+	static bool s_bActive = false;
+	if ( cl.IsActive() != s_bActive )
+	{
+		s_bActive = cl.IsActive();
+		printf( "LIVECVAR client active = %d at %.1f\n", (int)s_bActive, now );
+	}
+	if ( now < s_flNext )
+		return;
+	s_flNext = now + 2.0;
+	struct stat st;
+	if ( stat( "/tmp/webos_cvars.txt", &st ) != 0 || st.st_mtime == s_mtime )
+		return;
+	// a file left over from an earlier run must not be replayed (a stale "!quit" would close every launch)
+	static bool s_bFirstLook = true;
+	if ( s_bFirstLook )
+	{
+		s_bFirstLook = false;
+		if ( st.st_mtime < time( NULL ) - 10 )
+		{
+			s_mtime = st.st_mtime;
+			return;
+		}
+	}
+	s_mtime = st.st_mtime;
+	FILE *f = fopen( "/tmp/webos_cvars.txt", "r" );
+	if ( !f )
+		return;
+	char line[512];
+	while ( fgets( line, sizeof( line ), f ) )
+	{
+		char *nl = strpbrk( line, "\r\n" );
+		if ( nl ) *nl = 0;
+		if ( !line[0] || line[0] == '#' )
+			continue;
+		if ( line[0] == '?' )
+		{
+			if ( !Q_stricmp( line + 1, "tonemap" ) )
+			{
+				CMatRenderContextPtr pRenderContext( materials );
+				Vector v = pRenderContext->GetToneMappingScaleLinear();
+				printf( "LIVECVAR tonemap scale linear = %f %f %f, hdrType=%d\n", v.x, v.y, v.z, (int)g_pMaterialSystemHardwareConfig->GetHDRType() );
+			}
+			else
+			{
+				ConVar *pQ = g_pCVar->FindVar( line + 1 );
+				printf( "LIVECVAR ? %s = %s\n", line + 1, pQ ? pQ->GetString() : "(unknown)" );
+			}
+			continue;
+		}
+		if ( line[0] == '!' )
+		{
+			Cbuf_AddText( line + 1 );
+			Cbuf_AddText( "\n" );
+			printf( "LIVECVAR cmd: %s\n", line + 1 );
+			continue;
+		}
+		char *val = strchr( line, ' ' );
+		if ( !val )
+			continue;
+		*val++ = 0;
+		ConVar *pVar = g_pCVar->FindVar( line );
+		if ( !pVar )
+		{
+			printf( "LIVECVAR unknown: %s\n", line );
+			continue;
+		}
+		pVar->SetValue( val );
+		printf( "LIVECVAR %s = %s\n", line, pVar->GetString() );
+	}
+	fclose( f );
+}
+#endif
+
 void Host_RunFrame( float time )
 {
+#ifdef PLATFORM_WEBOS
+	WebOS_ApplyLiveCvars();
+#endif
 	static  double	timetotal = 0;
 	static  int		timecount = 0;
 	static	double  timestart = 0;
@@ -4873,6 +5732,11 @@ void Host_Shutdown(void)
 		return;
 	}
 	shutting_down = true;
+#ifdef PLATFORM_WEBOS
+	extern void WebOS_PanelHzShutdown();
+	WebOS_PanelHzShutdown();	// webos_panelrate.cpp: the kernel's flip divider back (menu Quit ends here)
+	WebOS_StallWatchStop();
+#endif
 
 	phonehome->Message( IPhoneHome::PHONE_MSG_ENGINEEND, NULL );
 	phonehome->Shutdown();

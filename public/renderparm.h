@@ -27,6 +27,10 @@ enum RenderParamVector_t
 	VECTOR_RENDERPARM_HMDWARP_GROW_ABOVEBELOW,
 	VECTOR_RENDERPARM_HMDWARP_ASPECT,
 	INT_RENDERPARM_DISTORTION_TYPE,
+	// webOS: screen rectangle (NDC) for the full-screen stencil / depth clear quads (DrawClearBufferQuad), set around a
+	// portal's stencil passes (PortalRender.cpp): MIN = (min x, min y, 1 = on), MAX = (max x, max y, 0)
+	VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MIN,
+	VECTOR_RENDERPARM_WEBOS_CLEARQUAD_MAX,
 
 	MAX_VECTOR_RENDER_PARMS = 20
 };

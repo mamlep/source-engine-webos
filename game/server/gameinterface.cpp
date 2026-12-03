@@ -1176,6 +1176,7 @@ ConVar  trace_report( "trace_report", "0" );
 
 void CServerGameDLL::GameFrame( bool simulating )
 {
+	WEBOS_PHASE( "sv GameFrame" );
 	VPROF( "CServerGameDLL::GameFrame" );
 
 	// Don't run frames until fully restored
@@ -1276,6 +1277,7 @@ void CServerGameDLL::GameFrame( bool simulating )
 //-----------------------------------------------------------------------------
 void CServerGameDLL::PreClientUpdate( bool simulating )
 {
+	WEBOS_PHASE( "sv PreClientUpdate" );
 	if ( !simulating )
 		return;
 

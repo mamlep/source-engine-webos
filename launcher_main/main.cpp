@@ -214,8 +214,345 @@ static void WaitForDebuggerConnect( int argc, char *argv[], int time )
 
 #endif // !LINUX
 
+#if defined(PLATFORM_WEBOS) && defined(__clang__) && defined(__arm__) && defined(PLATFORM_GLIBC)
+// clang emits 16-byte-aligned NEON loads/stores for the engine's ALIGN16 types, but 32-bit glibc malloc only
+// guarantees 8 bytes. These definitions are exported from the executable (-rdynamic), so every module's malloc/new
+// resolves here.
+#include <stdint.h>
+extern "C" {
+void *__libc_memalign( size_t align, size_t size );
+void *__libc_realloc( void *p, size_t size );
+void __libc_free( void *p );
+size_t malloc_usable_size( void *p );
+
+// glibc's memalign always takes the arena lock and bypasses its per-thread cache (8-10% of the main thread), so
+// small blocks are recycled through per-thread free lists (16-byte size classes by usable size). A thread's lists
+// are not drained when it exits. WEBOS_MALLOC_CACHE=0 turns the lists off (read at the first free).
+enum { kCacheClasses = 65, kCacheMaxPerClass = 48 };	// classes 1..64 = 16..1024 bytes
+struct AllocCache_t
+{
+	void *m_pHead[kCacheClasses];
+	unsigned short m_nCount[kCacheClasses];
+};
+static __thread AllocCache_t t_AllocCache;
+static int s_nAllocCacheOn = -1;
+
+static inline bool AllocCacheOn()
+{
+	if ( s_nAllocCacheOn < 0 )
+	{
+		const char *p = getenv( "WEBOS_MALLOC_CACHE" );
+		s_nAllocCacheOn = ( p && p[0] == '0' ) ? 0 : 1;
+	}
+	return s_nAllocCacheOn != 0;
+}
+
+static inline void *AlignedAlloc( size_t size )
+{
+	if ( size <= 1024 && s_nAllocCacheOn != 0 )
+	{
+		const unsigned c = size ? ( size + 15 ) >> 4 : 1;
+		AllocCache_t &cache = t_AllocCache;
+		void *p = cache.m_pHead[c];
+		if ( p )
+		{
+			cache.m_pHead[c] = *(void **)p;
+			cache.m_nCount[c]--;
+			return p;
+		}
+		return __libc_memalign( 16, c << 4 );
+	}
+	return __libc_memalign( 16, size );
+}
+
+__attribute__((visibility("default"))) void *malloc( size_t size )
+{
+	return AlignedAlloc( size );
+}
+
+__attribute__((visibility("default"))) void free( void *p )
+{
+	if ( !p )
+		return;
+	if ( !( (uintptr_t)p & 15 ) && AllocCacheOn() )
+	{
+		const size_t c = malloc_usable_size( p ) >> 4;	// the block can serve any request up to c * 16 bytes
+		if ( c >= 1 && c < kCacheClasses )
+		{
+			AllocCache_t &cache = t_AllocCache;
+			if ( cache.m_nCount[c] < kCacheMaxPerClass )
+			{
+				*(void **)p = cache.m_pHead[c];
+				cache.m_pHead[c] = p;
+				cache.m_nCount[c]++;
+				return;
+			}
+		}
+	}
+	__libc_free( p );
+}
+
+__attribute__((visibility("default"))) void *calloc( size_t n, size_t size )
+{
+	if ( size && n > (size_t)-1 / size )
+		return NULL;
+	void *p = AlignedAlloc( n * size );
+	if ( p )
+		memset( p, 0, n * size );
+	return p;
+}
+
+__attribute__((visibility("default"))) void *realloc( void *p, size_t size )
+{
+	void *q = __libc_realloc( p, size );
+	if ( q && ( (uintptr_t)q & 15 ) )
+	{
+		void *r = AlignedAlloc( size );
+		if ( !r )
+			return q;
+		memcpy( r, q, size );
+		__libc_free( q );
+		q = r;
+	}
+	return q;
+}
+}
+#endif
+
+#ifdef PLATFORM_WEBOS
+#include <sys/stat.h>
+#include <glob.h>
+#include <unistd.h>
+
+// webOS: the app dir is read-only and holds only binaries (bin/, lib/). Game data (hl2/, portal/, platform/) is
+// looked for in $PORTAL_DATA, on USB drives, in the TV's internal storage, in $HOME, then in <app>/data
+// (webos/app/portal.sh and rootrun.sh search the same places).
+static char s_appDir[PATH_MAX];
+static char s_dataDir[PATH_MAX];
+static char *s_argv[256];
+static char s_cmdline[4096];
+
+static bool WebOS_IsDataDir( const char *dir )
+{
+	char test[PATH_MAX];
+	struct stat st;
+	snprintf( test, sizeof(test), "%s/portal/gameinfo.txt", dir );
+	return stat( test, &st ) == 0;
+}
+
+static bool WebOS_EnvOn( const char *pName )
+{
+	const char *p = getenv( pName );
+	return p && atoi( p ) > 0;
+}
+
+// pops up a webOS toast; best effort (a jailed app may not be allowed to), never blocks
+static void WebOS_Toast( const char *pJsonMessage )
+{
+	// "luna-send -n 1" can exit without sending; "-i" always sends but never exits, so it is killed after 3 s
+	char cmd[1024];
+	snprintf( cmd, sizeof(cmd), "( %s -i luna://com.webos.notification/createToast '{\"sourceId\":\"org.sourceengine.portal\",\"message\":\"%s\"}' "
+		"& p=$!; sleep 3; kill $p ) >/dev/null 2>&1 &", getuid() == 0 ? "luna-send" : "luna-send-pub", pJsonMessage );
+	if ( system( cmd ) ) {}
+}
+
+static const char *s_pszDataPatterns[] = {
+	"/tmp/usb/*/*/portal-webos", "/tmp/usb/*/*/Portal", "/tmp/usb/*/*",
+	"/media/developer/portal-webos", "/media/internal/portal-webos", "$HOME/portal-webos", NULL };
+
+static bool WebOS_FindDataDir()
+{
+	const char *env = getenv( "PORTAL_DATA" );
+	if ( env && WebOS_IsDataDir( env ) ) { snprintf( s_dataDir, sizeof(s_dataDir), "%s", env ); return true; }
+
+	const char *home = getenv( "HOME" );
+	char homeData[PATH_MAX];
+	snprintf( homeData, sizeof(homeData), "%s/portal-webos", home && home[0] ? home : "/nonexistent" );
+
+	for ( int i = 0; s_pszDataPatterns[i]; i++ )
+	{
+		glob_t g;
+		const char *pattern = s_pszDataPatterns[i];
+		if ( glob( strncmp( pattern, "$HOME/", 6 ) ? pattern : homeData, 0, NULL, &g ) == 0 )
+		{
+			for ( size_t j = 0; j < g.gl_pathc; j++ )
+			{
+				if ( WebOS_IsDataDir( g.gl_pathv[j] ) )
+				{
+					snprintf( s_dataDir, sizeof(s_dataDir), "%s", g.gl_pathv[j] );
+					globfree( &g );
+					return true;
+				}
+			}
+			globfree( &g );
+		}
+	}
+
+	snprintf( s_dataDir, sizeof(s_dataDir), "%s/data", s_appDir );
+	return WebOS_IsDataDir( s_dataDir );
+}
+
+// Crash report in the log: signal, fault address, and pc / lr as module + offset (for addr2line), then the default
+// action. Best effort: stdio is not async-signal-safe.
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
+static void WebOS_PrintAddr( const char *pName, void *p )
+{
+	Dl_info info;
+	if ( dladdr( p, &info ) && info.dli_fname )
+		fprintf( stdout, " %s %p = %s+0x%lx (%s)", pName, p, info.dli_fname,
+			(unsigned long)( (char *)p - (char *)info.dli_fbase ), info.dli_sname ? info.dli_sname : "?" );
+	else
+		fprintf( stdout, " %s %p", pName, p );
+}
+static void WebOS_CrashHandler( int nSig, siginfo_t *pInfo, void *pContext )
+{
+	char szComm[32] = "?";
+	{
+		char szPath[64];
+		snprintf( szPath, sizeof( szPath ), "/proc/self/task/%ld/comm", (long)syscall( SYS_gettid ) );
+		FILE *f = fopen( szPath, "r" );
+		if ( f )
+		{
+			if ( fgets( szComm, sizeof( szComm ), f ) )
+				szComm[strcspn( szComm, "\n" )] = 0;
+			fclose( f );
+		}
+	}
+	fprintf( stdout, "WEBOS crash: signal %d (code %d) at address %p, thread %ld (%s):", nSig, pInfo->si_code, pInfo->si_addr, (long)syscall( SYS_gettid ), szComm );
+#if defined( __arm__ )
+	const mcontext_t &mc = ( (ucontext_t *)pContext )->uc_mcontext;
+	WebOS_PrintAddr( "pc", (void *)mc.arm_pc );
+	WebOS_PrintAddr( "lr", (void *)mc.arm_lr );
+#endif
+	fprintf( stdout, "\n" );
+	fflush( stdout );
+	signal( nSig, SIG_DFL );
+	raise( nSig );
+}
+
+static void WebOS_Setup( int &argc, char **&argv )
+{
+	ssize_t n = readlink( "/proc/self/exe", s_appDir, sizeof(s_appDir) - 1 );
+	if ( n <= 0 ) return;
+	s_appDir[n] = 0;
+	char *slash = strrchr( s_appDir, '/' );
+	if ( slash ) *slash = 0;
+	// a launcher copy that lives elsewhere (the optional libmali bundle has its own) is told the app dir
+	if ( getenv( "WEBOS_APPDIR" ) && getenv( "WEBOS_APPDIR" )[0] )
+		snprintf( s_appDir, sizeof( s_appDir ), "%s", getenv( "WEBOS_APPDIR" ) );
+
+	bool bHaveData = WebOS_FindDataDir();
+
+	// Started directly by the app manager inside the devmode jail (a cached appinfo with main=hl2_launcher) and the
+	// data is not visible from here: portal.sh asks the Homebrew Channel (rooted TVs) to start us outside.
+	if ( !bHaveData && getuid() != 0 && !getenv( "PORTAL_STUB" ) )
+	{
+		char stub[PATH_MAX];
+		snprintf( stub, sizeof(stub), "%s/portal.sh", s_appDir );
+		setenv( "PORTAL_STUB", "1", 1 );
+		execl( "/bin/sh", "sh", stub, (char*)NULL );
+	}
+
+	// log into the data dir, else /tmp. WEBOS_LOG_APPEND: restarted by sdlmgr.cpp's wl_mali fallback, keep the log.
+	char logPath[PATH_MAX];
+	const char *logMode = getenv( "WEBOS_LOG_APPEND" ) ? "a" : "w";
+	snprintf( logPath, sizeof(logPath), "%s/portal-webos.log", bHaveData ? s_dataDir : "/tmp" );
+	if ( !freopen( logPath, logMode, stdout ) )
+		freopen( "/tmp/portal-webos.log", logMode, stdout );
+	dup2( fileno(stdout), fileno(stderr) );
+	setvbuf( stdout, NULL, _IOLBF, 0 );
+	setvbuf( stderr, NULL, _IONBF, 0 );
+
+	printf( "webOS launcher: app dir '%s', data dir '%s' (%s)\n", s_appDir, s_dataDir, bHaveData ? "found" : "NOT FOUND" );
+	for ( int i = 0; i < argc; i++ ) printf( "  argv[%d] = %s\n", i, argv[i] );
+
+	if ( !bHaveData )
+	{
+		printf( "No game data found. Copy the hl2, portal and platform folders into a 'portal-webos' folder on a USB drive.\n"
+			"Searched: $PORTAL_DATA ('%s'),", getenv( "PORTAL_DATA" ) ? getenv( "PORTAL_DATA" ) : "" );
+		for ( int i = 0; s_pszDataPatterns[i]; i++ )
+			printf( " %s", s_pszDataPatterns[i] );
+		printf( " %s (each must contain portal/gameinfo.txt)\n", s_dataDir );
+		WebOS_Toast( "Portal: game data not found. Copy the hl2, portal and platform folders into a folder named portal-webos on a USB drive." );
+		exit( 1 );
+	}
+
+	static char binDir[PATH_MAX], ldPath[PATH_MAX*3];
+	snprintf( binDir, sizeof(binDir), "%s/bin", s_appDir );
+	const char *oldLd = getenv( "LD_LIBRARY_PATH" );
+	snprintf( ldPath, sizeof(ldPath), "%s/lib:%s/bin%s%s", s_appDir, s_appDir, oldLd ? ":" : "", oldLd ? oldLd : "" );
+	setenv( "LD_LIBRARY_PATH", ldPath, 1 );
+	setenv( "APP_LIB_PATH", binDir, 1 );
+	setenv( "VALVE_GAME_PATH", s_dataDir, 1 );
+	if ( !getenv( "XDG_RUNTIME_DIR" ) ) setenv( "XDG_RUNTIME_DIR", "/tmp/xdg", 1 );
+	setenv( "SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true", 0 );
+	// answer the app manager's relaunch event (icon tapped while running): SDL raises the window
+	setenv( "SDL_WEBOS_REGISTER_APP", "true", 0 );
+	chdir( s_dataDir );
+
+	// argv: binary, then cmdline.txt (data dir overrides app dir), dropping the JSON blob webOS passes
+	int n_args = 0;
+	s_argv[n_args++] = argv[0];
+	char cmdPath[PATH_MAX];
+	snprintf( cmdPath, sizeof(cmdPath), "%s/cmdline.txt", s_dataDir );
+	FILE *f = fopen( cmdPath, "r" );
+	if ( !f ) { snprintf( cmdPath, sizeof(cmdPath), "%s/cmdline.txt", s_appDir ); f = fopen( cmdPath, "r" ); }
+	if ( f )
+	{
+		size_t len = fread( s_cmdline, 1, sizeof(s_cmdline) - 1, f );
+		s_cmdline[len] = 0;
+		fclose( f );
+	}
+	else
+		strcpy( s_cmdline, "-game portal -fullscreen -w 1280 -h 720 -nosteam -insecure -nouserclip +cl_showfps 1" );
+
+	for ( char *tok = strtok( s_cmdline, " \t\r\n" ); tok && n_args < 250; tok = strtok( NULL, " \t\r\n" ) )
+		s_argv[n_args++] = tok;
+	s_argv[n_args++] = (char*)"-basedir";
+	s_argv[n_args++] = s_dataDir;
+	for ( int i = 1; i < argc && n_args < 255; i++ )
+		if ( argv[i][0] != '{' ) s_argv[n_args++] = argv[i];
+	s_argv[n_args] = NULL;
+	argc = n_args;
+	argv = s_argv;
+}
+#endif // PLATFORM_WEBOS
+
 int main( int argc, char *argv[] )
 {
+#ifdef PLATFORM_WEBOS
+	if( WebOS_EnvOn("WEBOS_WLMALI") && getenv("NO_EXECVE_AGAIN") == NULL )
+	{
+		// Started with the optional libmali bundle: set up in place, without the re-exec. The start script's
+		// LD_LIBRARY_PATH has the bundle's lib/ ahead of the app's lib/ and bin/; WebOS_Setup's would put the app's first.
+		WebOS_Setup( argc, argv );
+		setenv( "NO_EXECVE_AGAIN", "1", 1 );
+	}
+	{
+		struct sigaction sa = {};
+		sa.sa_sigaction = WebOS_CrashHandler;
+		sa.sa_flags = SA_SIGINFO;
+		const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE };
+		for ( int i = 0; i < 4; i++ )
+			sigaction( sigs[i], &sa, NULL );
+	}
+	if( getenv("NO_EXECVE_AGAIN") == NULL )
+	{
+		WebOS_Setup( argc, argv );
+		extern char** environ;
+		setenv("NO_EXECVE_AGAIN", "1", 1);
+		execve( "/proc/self/exe", argv, environ );
+		perror( "execve" );
+	}
+	else
+	{
+		// re-exec'd: stdout/stderr already point at the log (inherited fds)
+		setvbuf( stdout, NULL, _IOLBF, 0 );
+		setvbuf( stderr, NULL, _IONBF, 0 );
+	}
+#endif
 	char ld_path[4196];
 	char *path = "bin/";
 	char *ld_env;
@@ -235,7 +572,17 @@ int main( int argc, char *argv[] )
 		execve(argv[0], argv, environ);
 	}
 
-	void *launcher = dlopen( "bin/liblauncher" DLL_EXT_STRING, RTLD_NOW );
+	void *launcher = NULL;
+#ifdef PLATFORM_WEBOS
+	if( getenv("APP_LIB_PATH") )	// set by WebOS_Setup: the binaries live apart from the cwd (data dir)
+	{
+		char launcherPath[PATH_MAX];
+		snprintf( launcherPath, sizeof(launcherPath), "%s/liblauncher" DLL_EXT_STRING, getenv("APP_LIB_PATH") );
+		launcher = dlopen( launcherPath, RTLD_NOW );
+	}
+	if ( !launcher )
+#endif
+		launcher = dlopen( "bin/liblauncher" DLL_EXT_STRING, RTLD_NOW );
 	if ( !launcher )
 		fprintf( stderr, "%s\nFailed to load the launcher\n", dlerror() );
 
@@ -255,7 +602,7 @@ int main( int argc, char *argv[] )
 		return 0;
 	}
 
-#if defined(__clang__) && !defined(OSX)
+#if defined(__clang__) && !defined(OSX) && !defined(PLATFORM_WEBOS)
 	// When building with clang we absolutely need the allocator to always
 	// give us 16-byte aligned memory because if any objects are tagged as
 	// being 16-byte aligned then clang will generate SSE instructions to move
