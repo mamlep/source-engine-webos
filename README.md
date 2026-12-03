@@ -1,3 +1,8 @@
+## webOS (LG TVs)
+
+This fork adds a port of Portal to LG webOS TVs. See [webos/README.md](webos/README.md) for build and install instructions.
+Tested on a LG CX, with backported display drivers from a C1. (Almost) stable 60fps @ 720p.
+
 # Source Engine
 [![GitHub Actions Status](https://github.com/nillerusr/source-engine/actions/workflows/build.yml/badge.svg)](https://github.com/nillerusr/source-engine/actions/workflows/build.yml) [![GitHub Actions Status](https://github.com/nillerusr/source-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/nillerusr/source-engine/actions/workflows/tests.yml)
  Discord: [![Discord Server](https://img.shields.io/discord/672055862608658432.svg)](https://discord.gg/hZRB7WMgGw)
